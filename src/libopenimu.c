@@ -590,8 +590,7 @@ static const IMU_TokenMap_TypeDef IMU_TokenTable[] =
  * @note Table-driven token list in fixed order attitude→accel_raw→accel_cali→gyro_raw→gyro_cali→mag_raw→mag_cali,
  *       matching the module output order (ATCMD §6.1). Illegal masks are safely resolved:
  *       empty→IMU_RAW_ALL, multiple attitude→quat_additional, no attitude→prepend quat_additional.
- *       The generic IMU_RAW_QUAT intent is resolved to quat_additional only on the direct-driver path
- *       (the portable layer resolves it per AlgFilterType before calling libOpenIMU_Init). | 表驱动按固定顺序生成token列表；非法位掩码安全回退（空→全选、多姿态→quat_additional、无姿态→补quat_additional）；通用IMU_RAW_QUAT仅在直传驱动路径下按quat_additional解析
+ *       姿态 token 必须显式指定（无通用意图位）。 | 表驱动按固定顺序生成token列表；非法位掩码安全回退（空→全选、多姿态→quat_additional、无姿态→补quat_additional）
  */
 static void libOpenIMU_BuildUploadFormat(IMU_rawType rawType, libOpenIMU_UploadFormat fmt)
 {
@@ -619,29 +618,14 @@ static void libOpenIMU_BuildUploadFormat(IMU_rawType rawType, libOpenIMU_UploadF
     {
         /* 多个姿态 token：模组只允许一个，回退为 quat_additional */
         printf("[OpenIMU] multiple attitude tokens, fallback to quat_additional.\r\n");
-        rawType &= ~( IMU_RAW_ATTITUDE_MASK | IMU_RAW_QUAT );
+        rawType &= ~IMU_RAW_ATTITUDE_MASK;
         rawType |= IMU_RAW_QUAT_ADDITIONAL;
     }
-    else if (attitudeCount == 1)
+    else if (attitudeCount == 0)
     {
-        /* 显式姿态位优先：清除通用 quat 意图标记 */
-        rawType &= ~IMU_RAW_QUAT;
-    }
-    else /* attitudeCount == 0 */
-    {
-        if (rawType & IMU_RAW_QUAT)
-        {
-            /* 通用 quat 意图位（直传驱动路径的防御性默认）：按 quat_additional 处理 */
-            printf("[OpenIMU] generic IMU_RAW_QUAT -> quat_additional.\r\n");
-            rawType &= ~IMU_RAW_QUAT;
-            rawType |= IMU_RAW_QUAT_ADDITIONAL;
-        }
-        else
-        {
-            /* 有附加传感器但无姿态位：模组要求必须含姿态 token，否则其它数据无法读取，补 quat_additional */
-            printf("[OpenIMU] no attitude token, prepend quat_additional.\r\n");
-            rawType |= IMU_RAW_QUAT_ADDITIONAL;
-        }
+        /* 有附加传感器但无姿态位：模组要求必须含姿态 token，否则其它数据无法读取，补 quat_additional */
+        printf("[OpenIMU] no attitude token, prepend quat_additional.\r\n");
+        rawType |= IMU_RAW_QUAT_ADDITIONAL;
     }
     sLibOpenIMU->IMU_rawType = rawType;
 
@@ -900,7 +884,6 @@ static bool libOpenIMU_TryParseHexFrame(void)
         libOpenIMU_ParseHexFrameData(sLibOpenIMU->rxBuf);
         sLibOpenIMU->rxLen -= hexFrameDataBytes;
         memmove(sLibOpenIMU->rxBuf, sLibOpenIMU->rxBuf + hexFrameDataBytes, sLibOpenIMU->rxLen);
-        libOpenIMU_PrintFrame();
         return true;
     }
     return false;
@@ -1015,7 +998,7 @@ void libOpenIMU_Init(libOpenIMU_IO *pIo, libOpenIMU_TypeDef *pInst, libOpenIMU_U
     sLibOpenIMU->uploadFormat = uploadFormat;
 
     /* 保存上传内容组合并动态生成上传格式命令/校验串/期望帧长（未选中组经 memset 保持 0）；
-     * quat 变体已由调用方（portable 层）按 AlgFilterType 解析为显式姿态位，驱动不再读取 algFilterType */
+     * 姿态 token 必须由调用方显式指定（无通用意图位），驱动不读取 algFilterType */
     sLibOpenIMU->IMU_rawType = IMU_rawType;
     libOpenIMU_BuildUploadFormat(IMU_rawType, uploadFormat);
 
@@ -1082,67 +1065,102 @@ bool libOpenIMU_GetFrame(libOpenIMU_Frame *pFrame)
     return true;
 }
 
-/** @name Print switches
- * @brief Print toggles for libOpenIMU_PrintFrame data groups (1=print, 0=off) | libOpenIMU_PrintFrame中各数据组打印开关（1=打印，0=不打印）
- * @{
- */
 /**
- * @brief Print quaternion (w,x,y,z) | 打印四元数（w,x,y,z）
+ * @brief Print selected data groups of a frame per the configured IMU_rawType | 按配置的IMU_rawType打印帧内被选中的数据组
+ * @param pFrame Frame to print; must not be NULL | 待打印帧指针，不能为NULL
+ * @details Prints only the groups selected in the configured IMU_rawType, with
+ *          group names identical to the IMU_rawType_e tokens
+ *          (quat_base/quat_additional/euler_base/euler_additional/accel_raw/
+ *          accel_cali/gyro_raw/gyro_cali/mag_raw/mag_cali), separated by " | ".
+ *          Units: euler in deg, accel in g, gyro in dps, mag in uT.
+ *          No prefix and no newline are printed, so callers can prepend their
+ *          own timestamp/tag and append "\r\n". | 仅打印IMU_rawType选中的数据组，组名与IMU_rawType_e token一致，组间以" | "分隔；不带前缀与换行，调用方自行补时间戳前缀与"\r\n"
  */
-#define LIBOPENIMU_PRINT_QUAT (0)
-/**
- * @brief Print accelerometer (x,y,z in g) | 打印加速度计（x,y,z，单位g）
- */
-#define LIBOPENIMU_PRINT_ACCEL (0)
-/**
- * @brief Print gyroscope (x,y,z in dps) | 打印陀螺仪（x,y,z，单位°/s）
- */
-#define LIBOPENIMU_PRINT_GYRO (0)
-/**
- * @brief Print magnetometer (x,y,z in µT) | 打印磁力计（x,y,z，单位µT）
- */
-#define LIBOPENIMU_PRINT_MAG (0)
-
-#define LIBOPENIMU_ATLEAST_ONE_PRINT (LIBOPENIMU_PRINT_QUAT || LIBOPENIMU_PRINT_ACCEL || LIBOPENIMU_PRINT_GYRO || LIBOPENIMU_PRINT_MAG)
-/** @} */
-
-/**
- * @brief Print the latest valid frame data (debug) | 打印最新有效帧数据（调试用）
- * @return void
- * @note Each data group's printing is independently controlled by the LIBOPENIMU_PRINT_* switches | 各组打印由LIBOPENIMU_PRINT_*开关分别控制
- */
-void libOpenIMU_PrintFrame(void)
+void libOpenIMU_PrintFrameGroups( const libOpenIMU_Frame *pFrame )
 {
-    libOpenIMU_Frame *pFrame = &sLibOpenIMU->frame;
+    const IMU_rawType rt = sLibOpenIMU->IMU_rawType;
+    int sep = 0;
 
-    if (!sLibOpenIMU->frameValid)
+    if ( pFrame == NULL )
     {
-        printf("[OpenIMU] no valid frame yet\r\n");
         return;
     }
 
-#if LIBOPENIMU_ATLEAST_ONE_PRINT
-    printf("[OpenIMU] t=%lu", (unsigned long)pFrame->timestampMs);
-#endif
-
-#if (LIBOPENIMU_PRINT_QUAT == 1)
-    printf(" q(wxyz)=%.4f,%.4f,%.4f,%.4f",
-           pFrame->quat_wxyz[0], pFrame->quat_wxyz[1], pFrame->quat_wxyz[2], pFrame->quat_wxyz[3]);
-#endif
-#if (LIBOPENIMU_PRINT_ACCEL == 1)
-    printf(" a(g)=%.3f,%.3f,%.3f",
-           pFrame->accel_g[0], pFrame->accel_g[1], pFrame->accel_g[2]);
-#endif
-#if (LIBOPENIMU_PRINT_GYRO == 1)
-    printf(" g(dps)=%.3f,%.3f,%.3f",
-           pFrame->gyro_dps[0], pFrame->gyro_dps[1], pFrame->gyro_dps[2]);
-#endif
-#if (LIBOPENIMU_PRINT_MAG == 1)
-    printf(" mag(uT)=%.3f,%.3f,%.3f",
-           pFrame->mag_uT[0], pFrame->mag_uT[1], pFrame->mag_uT[2]);
-#endif
-
-#if LIBOPENIMU_ATLEAST_ONE_PRINT
-    printf("\r\n");
-#endif
+    if ( rt & ( IMU_RAW_QUAT_BASE | IMU_RAW_QUAT_ADDITIONAL ) )
+    {
+        printf( "%squat_%s:w=%.4f x=%.4f y=%.4f z=%.4f",
+                ( sep++ ) ? " | " : "",
+                ( rt & IMU_RAW_QUAT_BASE ) ? "base" : "additional",
+                pFrame->quat_wxyz[0], pFrame->quat_wxyz[1],
+                pFrame->quat_wxyz[2], pFrame->quat_wxyz[3] );
+    }
+    if ( rt & ( IMU_RAW_EULER_BASE | IMU_RAW_EULER_ADDITIONAL ) )
+    {
+        printf( "%seuler_%s:x=%.3f y=%.3f z=%.3f",
+                ( sep++ ) ? " | " : "",
+                ( rt & IMU_RAW_EULER_BASE ) ? "base" : "additional",
+                pFrame->euler_deg[0], pFrame->euler_deg[1],
+                pFrame->euler_deg[2] );
+    }
+    if ( rt & IMU_RAW_ACCEL_RAW )
+    {
+        printf( "%saccel_raw:x=%.3f y=%.3f z=%.3f",
+                ( sep++ ) ? " | " : "",
+                pFrame->accel_raw_g[0], pFrame->accel_raw_g[1],
+                pFrame->accel_raw_g[2] );
+    }
+    if ( rt & IMU_RAW_ACCEL_CALI )
+    {
+        printf( "%saccel_cali:x=%.3f y=%.3f z=%.3f",
+                ( sep++ ) ? " | " : "",
+                pFrame->accel_g[0], pFrame->accel_g[1],
+                pFrame->accel_g[2] );
+    }
+    if ( rt & IMU_RAW_GYRO_RAW )
+    {
+        printf( "%sgyro_raw:x=%.3f y=%.3f z=%.3f",
+                ( sep++ ) ? " | " : "",
+                pFrame->gyro_raw_dps[0], pFrame->gyro_raw_dps[1],
+                pFrame->gyro_raw_dps[2] );
+    }
+    if ( rt & IMU_RAW_GYRO_CALI )
+    {
+        printf( "%sgyro_cali:x=%.3f y=%.3f z=%.3f",
+                ( sep++ ) ? " | " : "",
+                pFrame->gyro_dps[0], pFrame->gyro_dps[1],
+                pFrame->gyro_dps[2] );
+    }
+    if ( rt & IMU_RAW_MAG_RAW )
+    {
+        printf( "%smag_raw:x=%.3f y=%.3f z=%.3f",
+                ( sep++ ) ? " | " : "",
+                pFrame->mag_raw_uT[0], pFrame->mag_raw_uT[1],
+                pFrame->mag_raw_uT[2] );
+    }
+    if ( rt & IMU_RAW_MAG_CALI )
+    {
+        printf( "%smag_cali:x=%.3f y=%.3f z=%.3f",
+                ( sep++ ) ? " | " : "",
+                pFrame->mag_uT[0], pFrame->mag_uT[1],
+                pFrame->mag_uT[2] );
+    }
 }
+
+/**
+ * @brief Print the latest valid frame data (debug) | 打印最新有效帧数据（调试用）
+ * @details Prefixes "[OpenIMU] t=<ms>" then prints the selected groups via
+ *          libOpenIMU_PrintFrameGroups(), ends with "\r\n". | 前缀 "[OpenIMU] t=<ms>"，经 libOpenIMU_PrintFrameGroups() 打印选中数据组，以 "\r\n" 结尾
+ */
+void libOpenIMU_PrintFrame(void)
+{
+    if ( !sLibOpenIMU->frameValid )
+    {
+        printf( "[OpenIMU] no valid frame yet\r\n" );
+        return;
+    }
+
+    printf( "[OpenIMU] t=%lu ", (unsigned long)sLibOpenIMU->frame.timestampMs );
+    libOpenIMU_PrintFrameGroups( &sLibOpenIMU->frame );
+    printf( "\r\n" );
+}
+

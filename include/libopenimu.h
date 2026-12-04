@@ -50,10 +50,8 @@ typedef enum {
 
 /** @brief OpenIMU 上传内容位域（按 bit 自由组合，经 libOpenIMU_Init 参数指定）
  * 位掩码决定上传哪几组数据，按新 AT+UPLOADFORMAT 格式映射为模组 token，可任意按位或组合：
- *   姿态 token（互斥，只能选一个）：quat_base / quat_additional / euler_base / euler_additional
+ *   姿态 token（互斥，必须显式选一个）：quat_base / quat_additional / euler_base / euler_additional
  *   附加传感器：accel/gyro/mag 的 raw 与 cali
- * 通用四元数意图位 IMU_RAW_QUAT 由调用方（portable 层）按 AlgFilterType 解析为显式姿态位；
- * 显式姿态位优先。
  */
 typedef enum IMU_rawType_e {
 	IMU_RAW_QUAT_BASE        = ( 1 << 0 ),  /**< 游戏旋转矢量四元数 quat_base（4 个 float） */
@@ -66,12 +64,7 @@ typedef enum IMU_rawType_e {
 	IMU_RAW_GYRO_CALI        = ( 1 << 7 ),  /**< 陀螺仪校准值 gyro_cali（3 个 float） */
 	IMU_RAW_MAG_RAW          = ( 1 << 8 ),  /**< 磁力计原始值 mag_raw（3 个 float） */
 	IMU_RAW_MAG_CALI         = ( 1 << 9 ),  /**< 磁力计校准值 mag_cali（3 个 float） */
-	IMU_RAW_QUAT             = ( 1 << 10 ), /**< 通用四元数意图位（变体由调用方按 AlgFilterType 解析为显式姿态位） */
-	/* 兼容组别名（旧组名默认映射校准值） */
-	IMU_RAW_ACCEL            = IMU_RAW_ACCEL_CALI,  /**< 组别名：加速度计校准值 */
-	IMU_RAW_GYRO             = IMU_RAW_GYRO_CALI,   /**< 组别名：陀螺仪校准值 */
-	IMU_RAW_MAG              = IMU_RAW_MAG_CALI,    /**< 组别名：磁力计校准值 */
-	IMU_RAW_ALL              = ( IMU_RAW_QUAT | IMU_RAW_ACCEL_CALI | IMU_RAW_GYRO_CALI | IMU_RAW_MAG_CALI )  /**< 全量（通用 quat + cali 三件套；默认解析为 quat_additional,accel_cali,gyro_cali,mag_cali） */
+	IMU_RAW_ALL              = ( IMU_RAW_QUAT_ADDITIONAL | IMU_RAW_ACCEL_CALI | IMU_RAW_GYRO_CALI | IMU_RAW_MAG_CALI )  /**< 全量（quat_additional + cali 三件套） */
 }IMU_rawType;
 
 /** @def IMU_RAW_ATTITUDE_MASK
@@ -150,8 +143,11 @@ typedef struct
 
 /** @def LIBOPENIMU_RX_BUF_SIZE
  * @brief UART6 接收累积缓冲大小（缓存未成行的数据）
+ * @note 必须 >= LIBOPENIMU_LINE_BUF_SIZE（192）：IMU_RAW_ALL 的 13 个浮点
+ *       字符串帧在带符号/小数时可能超过 128 字节，缓冲过小会丢掉行首字节，
+ *       导致 '\n' 到达时行被截断、ParseFrame 数值不足而整帧被丢弃。
  */
-#define LIBOPENIMU_RX_BUF_SIZE (128)
+#define LIBOPENIMU_RX_BUF_SIZE (192)
 
 /** @def LIBOPENIMU_BOOT_INIT_DELAY_MS
  * @brief 上电后等待模组初始化完成的延时（ms），默认 300ms
@@ -203,8 +199,8 @@ typedef struct
  * @param pIo          平台 IO 抽象（时间与串口读写回调），不能为 NULL
  * @param pInst        模块运行状态实例，不能为 NULL
  * @param uploadFormat 上传格式（字符串 CSV 或二进制 JustFloat）
- * @param IMU_rawType  上传内容组合位域（姿态/加速度/角速度/磁力计的全部 10 个 token 自由组合；
- *                     传 IMU_RAW_ALL 表示全量，默认经调用方解析为 quat_additional,accel_cali,gyro_cali,mag_cali）
+ * @param IMU_rawType  上传内容组合位域（姿态 token 必须显式指定一个：quat_base/quat_additional/
+ *                     euler_base/euler_additional；附加传感器按位或自由组合；IMU_RAW_ALL=全量）
  * @param targetBaud   目标波特率（传具体值如 LIBOPENIMU_BAUD_3000000 时，探测后把模组配置为该波特率；传 LIBOPENIMU_BAUD_UNKNOWN 表示不更改，保持探测值）
  * @note 需在调用本函数前完成底层串口（UART6）初始化
  */
@@ -240,8 +236,21 @@ bool libOpenIMU_GetFrame( libOpenIMU_Frame *pFrame );
 
 /**
  * @brief 打印最新有效帧数据（调试用）
+ * @note 前缀 "[OpenIMU] t=<ms>"，按配置的 IMU_rawType 打印选中数据组，以 "\r\n" 结尾
  */
 void libOpenIMU_PrintFrame( void );
+
+/**
+ * @brief 按配置的 IMU_rawType 打印帧内被选中的数据组（通用打印函数）
+ * @param pFrame 待打印帧指针，不能为 NULL
+ * @note 组名与 IMU_rawType_e 的 token 完全一致（quat_base/quat_additional/
+ *       euler_base/euler_additional/accel_raw/accel_cali/gyro_raw/gyro_cali/
+ *       mag_raw/mag_cali），仅打印被选中的组，组间以 " | " 分隔。
+ *       单位：euler 为 °，accel 为 g，gyro 为 °/s，mag 为 µT。
+ *       不打印前缀与换行，便于调用方自定义时间戳前缀后调用并自行补 "\r\n"。
+ *       配套 libOpenIMU_PrintFrame() 内部即调用本函数。
+ */
+void libOpenIMU_PrintFrameGroups( const libOpenIMU_Frame *pFrame );
 
 #ifdef __cplusplus
 }

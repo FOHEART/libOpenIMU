@@ -178,7 +178,7 @@ void libOpenIMU_Portable_Init( libOpenIMU_UploadFormat uploadFormat, IMU_rawType
    libOpenIMU_Portable_Init( LIBOPENIMU_UPLOAD_FORMAT_HEX, IMU_RAW_ALL, LIBOPENIMU_BAUD_3000000 );  /* IMU_RAW_ALL=四组全量；targetBaud 传具体值（如 LIBOPENIMU_BAUD_3000000）即把模组配置为目标波特率，传 LIBOPENIMU_BAUD_UNKNOWN 保持探测值 */
    ```
    - 内部完成开机流程：**断电 → 等待 100ms → 打开 UART6 → 上电 → 等待模组初始化（`bootInitDelayMs`，默认 300ms）** → `fullCycleUs` 填充 → `libOpenIMU_Init( &gLibOpenIMU_IO, &gLibOpenIMU, uploadFormat, IMU_rawType, targetBaud )`；
-   - `libOpenIMU_Init` 会先调用 `libOpenIMU_DetectBaudrate()` 探测模组当前波特率（遍历 `libOpenIMU_BaudRate`，逐档经 `setBaudrate` 切换主机串口、发 `AT\r\n` 等待 `\r\nOK\r\n`），命中后主机串口即保持在该波特率；随后读取 `getXfpkType()` 存到 `algFilterType`、保存 `uploadFormat`、`IMU_rawType` 与 `targetBaud`，并按 `IMU_rawType` 动态生成上传格式命令/校验串与期望帧长（`libOpenIMU_BuildUploadFormat`），把状态机复位到 `LIBOPENIMU_STATE_INIT`（该状态不再延时，开机等待已由移植层 `bootInitDelayMs` 完成，进入后先进入 config 模式、再按需配置目标波特率，然后继续配置）；
+   - `libOpenIMU_Init` 会先调用 `libOpenIMU_DetectBaudrate()` 探测模组当前波特率（遍历 `libOpenIMU_BaudRate`，逐档经 `setBaudrate` 切换主机串口、发 `AT\r\n` 等待 `\r\nOK\r\n`），命中后主机串口即保持在该波特率；随后保存 `uploadFormat`、`IMU_rawType` 与 `targetBaud`，并按 `IMU_rawType` 动态生成上传格式命令/校验串与期望帧长（`libOpenIMU_BuildUploadFormat`），把状态机复位到 `LIBOPENIMU_STATE_INIT`（该状态不再延时，开机等待已由移植层 `bootInitDelayMs` 完成，进入后先进入 config 模式、再按需配置目标波特率，然后继续配置）；
    - **开机/电源时序已内置于本函数**，`IMUSample_task` 无需再写断电/上电/开串口代码。
 
 2. **周期任务中**反复调用（本工程在 IMUSample_task 主循环）：
@@ -186,7 +186,7 @@ void libOpenIMU_Portable_Init( libOpenIMU_UploadFormat uploadFormat, IMU_rawType
    libOpenIMU_Poll();
    ```
    - 内部是**非阻塞状态机**：开机自动完成 config 模式 → （可选）设置目标波特率 → LED 关闭 → 设置上传格式 → 校验 → 进入 requestMeasurement 稳态；
-   - 上传格式内容按 `IMU_rawType` 动态生成新格式 token（`quat_base`/`quat_additional`、`accel_cali`、`gyro_cali`、`mag_cali`）；四元数 token 随 `algFilterType`（`XFPK_Base`→`quat_base`，`XFPK_Additional`→`quat_additional`），默认 `XFPK_Additional` 即 `quat_additional`；
+   - 上传格式内容按 `IMU_rawType` 动态生成新格式 token（`quat_base`/`quat_additional`、`accel_cali`、`gyro_cali`、`mag_cali`）；姿态 token 必须在 `IMU_rawType` 中显式指定（如 `XFPK_Base`→`IMU_RAW_QUAT_BASE`，`XFPK_Additional`→`IMU_RAW_QUAT_ADDITIONAL`）；
    - 稳态下每次 `Poll` 发送 `AT+requestFrame` 并等待 ≤3ms 解析一帧。
    - 初始化阶段（非 MEASUREMENT）命令发送受 **100ms 最小发送间隔**（`LIBOPENIMU_CMD_SEND_INTERVAL_MS`）节流，给模组反应时间；重试/状态间不会立即连发。
    - 无需额外延时/定时器调度，直接放进你的采样循环即可。
@@ -268,13 +268,13 @@ SET_CONFIG_MODE（AT+MODE=config，进入 config 模式——AT+UARTCFG 仅 conf
 | 配置 | 位置 | 说明 |
 |------|------|------|
 | 上传格式 | `libOpenIMU_Init`/`libOpenIMU_Portable_Init` 的 `uploadFormat` 参数（`LIBOPENIMU_UPLOAD_FORMAT_STRING` / `LIBOPENIMU_UPLOAD_FORMAT_HEX`） | 字符串 CSV 或二进制 JustFloat（帧内容/长度随 `IMU_rawType` 变化）；运行时选择 |
-| 上传内容组合 | `libOpenIMU_Init`/`libOpenIMU_Portable_Init` 的 `IMU_rawType` 参数（位域：`IMU_RAW_QUAT`/`IMU_RAW_ACCEL`/`IMU_RAW_GYRO`/`IMU_RAW_MAG`，可按位或；`IMU_RAW_ALL`=全量） | 决定上传哪几组数据：上传命令串、校验串、期望 float 个数与二进制帧长均按位掩码运行时生成；未选中组在 `libOpenIMU_Frame` 中保持 0 |
+| 上传内容组合 | `libOpenIMU_Init`/`libOpenIMU_Portable_Init` 的 `IMU_rawType` 参数（位域：姿态必须显式选一个 `IMU_RAW_QUAT_BASE/QUAT_ADDITIONAL/EULER_BASE/EULER_ADDITIONAL`，附加传感器 `IMU_RAW_ACCEL_RAW/CALI`、`IMU_RAW_GYRO_RAW/CALI`、`IMU_RAW_MAG_RAW/CALI`，可按位或；`IMU_RAW_ALL`=quat_additional 全量） | 决定上传哪几组数据：上传命令串、校验串、期望 float 个数与二进制帧长均按位掩码运行时生成；未选中组在 `libOpenIMU_Frame` 中保持 0 |
 | 波特率探测 | `libOpenIMU_IO.setBaudrate`（`libopenimu.c` 的 `libOpenIMU_DetectBaudrate`） | 遍历 `libOpenIMU_BaudRate` 探测模组当前波特率；`setBaudrate==NULL` 时跳过探测，按既有波特率继续 |
 | 目标波特率 | `libOpenIMU_Init`/`libOpenIMU_Portable_Init` 的 `targetBaud` 参数（`libOpenIMU_BaudRate` 枚举） | 探测后把模组波特率配置为目标值（`SET_BAUDRATE` 状态，参照 `ATCMD.md` §1.2）；传 `LIBOPENIMU_BAUD_UNKNOWN` 或目标==探测值时跳过 |
 | 发送间隔 | `LIBOPENIMU_CMD_SEND_INTERVAL_MS`（`libopenimu.c`，默认 100） | 初始化阶段（非 MEASUREMENT）两次 AT 命令发送的最小间隔 ms，给模组反应时间，避免立即重试/连发 |
 | 开机等待延时 | `libOpenIMU_IO.bootInitDelayMs` / `LIBOPENIMU_BOOT_INIT_DELAY_MS`（`libopenimu.h`） | 上电后等待模组初始化完成（默认 300ms），`libOpenIMU_Portable_Init` 开机流程使用 |
 | 模组电源 | `libOpenIMU_IO.powerOn` / `powerOff` | 开机流程断电/上电；无电源控制需求时可置空并去掉对应时序 |
-| 滤波类型 | `getXfpkType()` 返回值 | `XFPK_Base`（游戏旋转矢量）/ `XFPK_Additional`（标准，默认）；决定上传格式四元数 token（`XFPK_Base`→`quat_base`，`XFPK_Additional`→`quat_additional`） |
+| 滤波类型 | `getXfpkType()` 返回值（预留查询） | `XFPK_Base` / `XFPK_Additional`；不决定上传 token，姿态 token 由 `IMU_rawType` 显式指定 |
 | 状态 LED | 自动 | config 模式发 `AT+SETLED=OFF` 关闭 |
 | 调试打印 | `LIBOPENIMU_DEBUG_PRINT`（`libopenimu.c`） | 置 1 打印原始 RX/响应行/超时状态 |
 
