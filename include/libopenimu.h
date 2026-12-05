@@ -120,8 +120,13 @@ typedef enum {
  *          IMU_ 前缀（IMU_QUAT_BASE→quat_base、IMU_ACCEL_CALI→accel_cali...）。
  *          姿态 token 互斥（初始化时校验归一化），帧内只填充被选中的那个
  *          姿态字段，未选中的字段保持 0。
+ * @note 结构体不打包（自然对齐）：timestampMs 后为 RTC 字节组，编译器会把
+ *       uint16 毫秒对齐到 8，后续 float 数组全部落在 4 字节对齐偏移。帧字段
+ *       会被以 float* 指针批量访问（DispatchTokens 分发、HEX 候选帧校验），
+ *       Cortex-M33 的 FPU 访存（VLDR/VSTR）不支持非对齐地址——若此结构体
+ *       打包（pack(1)）或成员被移到非 4 对齐偏移，将触发 UNALIGNED
+ *       UsageFault（实测 2026-12-05 死机根因）。
  */
-#pragma pack(1)
 typedef struct
 {
 	uint32_t timestampMs;        /*!< 接收到该帧的时间 ms */
@@ -140,7 +145,6 @@ typedef struct
 	float    mag_raw[3];          /*!< 磁力计原始值 x,y,z（µT）（IMU_MAG_RAW） */
 	float    mag_cali[3];         /*!< 磁力计校准值 x,y,z（µT）（IMU_MAG_CALI） */
 }libOpenIMU_Frame;
-#pragma pack()
 
 /** @brief 平台抽象：时间（ms/us）、串口读写与模组电源控制
  * 由 portable 层实现并通过 libOpenIMU_Init 传入
@@ -200,8 +204,10 @@ typedef struct
  * 由 portable 层实例化，指针传入 libOpenIMU_Init；字段按功能分组：
  * 主机端状态 → 配置 → 设备发现/波特率 → 初始化状态机 → UARTCFG 跟踪 →
  * 稳态测量/数据看门狗 → 帧数据 → RX 累积缓冲 → 诊断与控制
+ * @note 结构体不打包（自然对齐）：保证内嵌 libOpenIMU_Frame 成员落在
+ *       4 字节对齐偏移——帧内 float 数组被以 float* 指针批量访问，
+ *       Cortex-M33 FPU 不支持非对齐访存（打包曾导致 UNALIGNED 死机）。
  */
-#pragma pack(1)
 typedef struct
 {
 	/* ---- 主机端状态 ---- */
@@ -249,7 +255,6 @@ typedef struct
 	uint8_t pollErrActive;                 /*!< 上一次 Poll 是否处于错误状态（边沿标记，日志限频用） */
 	uint32_t pollErrCount;                 /*!< Poll 返回非 OK 错误码的累计次数（不回绕取上限） */
 }libOpenIMU_TypeDef;
-#pragma pack()
 
 /** @} */
 
