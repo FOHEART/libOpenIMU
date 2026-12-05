@@ -141,12 +141,12 @@ static libOpenIMU_TypeDef *sLibOpenIMU;
 static const libOpenIMU_IO *sLibOpenIMU_IO;
 
 /**
- * @brief Runtime log print switch (1=on default, 0=off) | 运行日志打印开关（默认开）
+ * @brief Runtime log print switch (1=on, 0=off, default off) | 运行日志打印开关（默认关）
  * @details Gates library status logs (baud probe, state machine progress, retries,
  *          format fallbacks...). Frame data printing (libOpenIMU_PrintFrameGroups)
  *          is NOT gated here; applications control it by whether they call it. | 仅控制状态日志（波特率探测、状态机进度、重试、格式回退等）；数据帧打印不在此开关内，由应用层决定是否调用打印接口
  */
-static uint8_t sLibOpenIMU_LogEnable = 1U;
+static uint8_t sLibOpenIMU_LogEnable = 0U;
 
 /** @brief Log-gated print macro with RTC timestamp | 带时间戳的日志开关打印宏
  *  @details Output format: "[OpenIMU] hh:mm:ss.mss <message>" when the
@@ -1509,9 +1509,9 @@ void libOpenIMU_Init(libOpenIMU_IO *pIo, libOpenIMU_TypeDef *pInst, libOpenIMU_U
     sLibOpenIMU->targetBaud = targetBaud;
 
     /* 主机端初始化完成标志（仅表示实例/IO 就绪，不代表从机在线）；
-     * 实时数据帧打印开关默认开启 */
+     * 实时数据帧打印开关默认关闭（AT+IMUDATA 运行期开启） */
     sLibOpenIMU->hostInited = 1U;
-    sLibOpenIMU->dataPrintEnable = 1U;
+    sLibOpenIMU->dataPrintEnable = 0U;
 
     libOpenIMU_SetState(LIBOPENIMU_STATE_INIT);
 }

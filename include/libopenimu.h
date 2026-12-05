@@ -217,7 +217,7 @@ typedef struct
 	libOpenIMU_UploadFormat uploadFormat;  /*!< 上传格式（字符串或十六进制） */
 	IMU_rawType IMU_rawType;               /*!< 上传内容组合位域（经 libOpenIMU_ResolveUploadFormat 安全回退归一化） */
 	libOpenIMU_BaudRate targetBaud;        /*!< 目标波特率；UNKNOWN=不更改，保持探测值 */
-	uint8_t dataPrintEnable;               /*!< 实时数据帧打印开关（默认 1；应用层打印行为开关，AT+IMUDATA 运行期控制） */
+	uint8_t dataPrintEnable;               /*!< 实时数据帧打印开关（默认 0；应用层打印行为开关，AT+IMUDATA 运行期控制） */
 	uint8_t frameFloatCount;               /*!< 期望 float 个数 = Σ 选中组 float 数 */
 	uint16_t hexFrameBytes;                /*!< 二进制帧字节数 = frameFloatCount * 4 */
 
@@ -302,7 +302,7 @@ libOpenIMU_Error libOpenIMU_GetLastError( void );
 uint32_t libOpenIMU_GetPollErrCount( void );
 
 /**
- * @brief 设置实时数据帧打印开关（1=开默认，0=关；仅运行期生效，不复位不持久）
+ * @brief 设置实时数据帧打印开关（1=开，0=关默认；仅运行期生效，不复位不持久）
  * @note 只约束应用层是否调用 libOpenIMU_PrintFrameGroups() 等打印接口；
  *       状态日志由 libOpenIMU_SetLogEnable()（AT+IMULOG）单独控制
  */
@@ -325,7 +325,7 @@ bool libOpenIMU_GetFrame( libOpenIMU_Frame *pFrame );
  * @brief 设置库运行日志打印开关（波特率探测/配置状态机/校验等非数据打印）
  * @param enable 1=打印（默认），0=关闭；数据帧打印不受此开关影响，
  *               由应用层决定是否调用 libOpenIMU_PrintFrameGroups() 等接口。
- * @note 运行期开关，不复位不持久；复位后恢复默认开启。
+ * @note 运行期开关，不复位不持久；复位后恢复默认关闭。
  */
 void libOpenIMU_SetLogEnable( uint8_t enable );
 
