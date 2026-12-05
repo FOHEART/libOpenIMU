@@ -148,21 +148,42 @@ static const libOpenIMU_IO *sLibOpenIMU_IO;
  */
 static uint8_t sLibOpenIMU_LogEnable = 1U;
 
-/** @brief Log-gated print macro with tick timestamp | 带毫秒时间戳的日志开关打印宏
- *  @details Output format: "[OpenIMU][t=<ms>] <message>"; the timestamp comes
- *           from libOpenIMU_IO.getTickMs (guarded against pre-Init calls). |
- *           输出格式 "[OpenIMU][t=<ms>] <message>"，时间取自 getTickMs（含
- *           Init 前指针判空保护），由 AT+IMULOG 开关门控
+/** @brief Log-gated print macro with RTC timestamp | 带时间戳的日志开关打印宏
+ *  @details Output format: "[OpenIMU] hh:mm:ss.mss <message>" when the
+ *           libOpenIMU_IO.getTime callback is provided (returns nonzero);
+ *           otherwise falls back to "[OpenIMU][t=<ms>]" from getTickMs.
+ *           Guarded against pre-Init calls. | 提供getTime回调且返回非0时输出
+ *           "[OpenIMU] hh:mm:ss.mss <message>"（RTC 时间戳），否则回退
+ *           "[OpenIMU][t=<ms>]"（getTickMs）；含 Init 前指针判空保护，
+ *           由 AT+IMULOG 开关门控
  */
 #define LIBOPENIMU_LOG(...)                                                   \
     do                                                                        \
     {                                                                         \
         if (sLibOpenIMU_LogEnable != 0U)                                      \
         {                                                                     \
-            printf("[OpenIMU][t=%ums] ",                                      \
-                   (unsigned int)((sLibOpenIMU_IO != NULL)                    \
-                                      ? sLibOpenIMU_IO->getTickMs()           \
-                                      : 0U));                                 \
+            if ((sLibOpenIMU_IO != NULL) && (sLibOpenIMU_IO->getTime != NULL)) \
+            {                                                                 \
+                uint8_t logHou = 0U, logMin = 0U, logSec = 0U;                \
+                uint16_t logMs = 0U;                                          \
+                if (sLibOpenIMU_IO->getTime(&logHou, &logMin, &logSec,        \
+                                            &logMs) != 0U)                    \
+                {                                                             \
+                    printf("[OpenIMU] %02u:%02u:%02u.%03u ",                  \
+                           (unsigned int)logHou, (unsigned int)logMin,        \
+                           (unsigned int)logSec, (unsigned int)logMs);        \
+                }                                                             \
+                else                                                          \
+                {                                                             \
+                    printf("[OpenIMU][t=%ums] ",                              \
+                           (unsigned int)sLibOpenIMU_IO->getTickMs());        \
+                }                                                             \
+            }                                                                 \
+            else if (sLibOpenIMU_IO != NULL)                                  \
+            {                                                                 \
+                printf("[OpenIMU][t=%ums] ",                                  \
+                       (unsigned int)sLibOpenIMU_IO->getTickMs());            \
+            }                                                                 \
             printf(__VA_ARGS__);                                              \
         }                                                                     \
     } while (0)
@@ -175,6 +196,24 @@ void libOpenIMU_SetLogEnable( uint8_t enable )
 uint8_t libOpenIMU_GetLogEnable( void )
 {
     return sLibOpenIMU_LogEnable;
+}
+
+uint32_t libOpenIMU_GetPollErrCount( void )
+{
+    return (sLibOpenIMU != NULL) ? sLibOpenIMU->pollErrCount : 0U;
+}
+
+void libOpenIMU_SetDataPrintEnable( uint8_t enable )
+{
+    if (sLibOpenIMU != NULL)
+    {
+        sLibOpenIMU->dataPrintEnable = (enable != 0U) ? 1U : 0U;
+    }
+}
+
+uint8_t libOpenIMU_GetDataPrintEnable( void )
+{
+    return (sLibOpenIMU != NULL) ? sLibOpenIMU->dataPrintEnable : 0U;
 }
 
 /**
@@ -248,6 +287,9 @@ static void libOpenIMU_SetState(libOpenIMU_State state)
     sLibOpenIMU->formatSeen = false;
     sLibOpenIMU->rxLen = 0;
     sLibOpenIMU->baudStep = 0;
+    sLibOpenIMU->uartcfgWaitOk = 0U;
+    sLibOpenIMU->uartcfgOkSeen = 0U;
+    sLibOpenIMU->uartcfgOkScan = 0U;
     sLibOpenIMU->stateStartMs = sLibOpenIMU_IO->getTickMs();
     if (state == LIBOPENIMU_STATE_MEASUREMENT)
     {
@@ -376,15 +418,36 @@ static void libOpenIMU_RxAccumulateBytes(void)
 #endif
         for (uint32_t i = 0; i < n; i++)
         {
+            const uint8_t c = tmp[i];
+
             if (sLibOpenIMU->rxLen < LIBOPENIMU_RX_BUF_SIZE)
             {
-                sLibOpenIMU->rxBuf[sLibOpenIMU->rxLen++] = tmp[i];
+                sLibOpenIMU->rxBuf[sLibOpenIMU->rxLen++] = c;
             }
             else
             {
                 /* 累积缓冲满：丢弃最早一个字节，腾出空间 */
                 libOpenIMU_memmove(sLibOpenIMU->rxBuf, sLibOpenIMU->rxBuf + 1, LIBOPENIMU_RX_BUF_SIZE - 1);
-                sLibOpenIMU->rxBuf[LIBOPENIMU_RX_BUF_SIZE - 1] = tmp[i];
+                sLibOpenIMU->rxBuf[LIBOPENIMU_RX_BUF_SIZE - 1] = c;
+            }
+
+            /* AT+UARTCFG 等待期：在原始字节流中确认从机 OK——模组回 OK 后
+             * 可能立即切换波特率，OK 的换行字节可能丢失，不能依赖行解析 */
+            if ((sLibOpenIMU->uartcfgWaitOk != 0U) && (sLibOpenIMU->uartcfgOkSeen == 0U))
+            {
+                if (c == (uint8_t)'O')
+                {
+                    sLibOpenIMU->uartcfgOkScan = 1U;
+                }
+                else if ((sLibOpenIMU->uartcfgOkScan != 0U) && (c == (uint8_t)'K'))
+                {
+                    sLibOpenIMU->uartcfgOkSeen = 1U;
+                    sLibOpenIMU->uartcfgOkScan = 0U;
+                }
+                else
+                {
+                    sLibOpenIMU->uartcfgOkScan = 0U;
+                }
             }
         }
     }
@@ -658,9 +721,39 @@ static void libOpenIMU_InitStepSetBaudrate(void)
         sLibOpenIMU->lastCmdSendMs = sLibOpenIMU_IO->getTickMs();
         sLibOpenIMU->cmdPending = true;
         sLibOpenIMU->stateStartMs = sLibOpenIMU_IO->getTickMs();
+        if (sLibOpenIMU->baudStep == 1)
+        {
+            /* 发出 AT+UARTCFG=<baud>：武装"等待从机 OK"状态（每次重发都会
+             * 重新武装），由 RX 累积路径在原始字节流中确认 OK */
+            sLibOpenIMU->uartcfgWaitOk = 1U;
+            sLibOpenIMU->uartcfgOkSeen = 0U;
+            sLibOpenIMU->uartcfgOkScan = 0U;
+            sLibOpenIMU->uartcfgTargetBaud = libOpenIMU_BaudValue[sLibOpenIMU->targetBaud];
+        }
 #if (LIBOPENIMU_DEBUG_PRINT == 1)
         LIBOPENIMU_LOG("send len: %zu, cmd: %s", libOpenIMU_strlen(cmd), cmd);
 #endif
+    }
+
+    /* AT+UARTCFG 等待期：在原始字节流中确认 OK 后切换主机波特率并推进子步
+     * （不依赖行解析——模组回 OK 后可能立即切波特率，OK 的换行字节可能丢失）；
+     * 置 rxLen=0 清除旧波特率残留，验证子步重新发 AT。未收到 OK 时不切换、
+     * 不等待固定时间，由超时重试机制重发 UARTCFG */
+    if ((sLibOpenIMU->uartcfgWaitOk != 0U) && (sLibOpenIMU->uartcfgOkSeen != 0U) &&
+        (sLibOpenIMU->baudStep == 1))
+    {
+        const uint32_t targetBaud = sLibOpenIMU->uartcfgTargetBaud;
+
+        sLibOpenIMU->uartcfgWaitOk = 0U;
+        sLibOpenIMU->uartcfgOkSeen = 0U;
+        sLibOpenIMU->rxLen = 0U;
+        sLibOpenIMU_IO->setBaudrate(targetBaud);
+        LIBOPENIMU_LOG("OK received, host baud switched to %lu\r\n",
+               (unsigned long)targetBaud);
+        sLibOpenIMU->baudStep = 2;
+        sLibOpenIMU->cmdPending = false;
+        sLibOpenIMU->stateStartMs = sLibOpenIMU_IO->getTickMs();
+        return;
     }
 
     /* 轮询读取响应 */
@@ -687,7 +780,11 @@ static void libOpenIMU_InitStepSetBaudrate(void)
             }
             if (sLibOpenIMU->baudStep == 1)
             {
-                /* 模组已切换波特率 → 主机串口同步切换 → 进入验证子步 */
+                /* 模组已切换波特率 → 主机串口同步切换 → 进入验证子步
+                 *（行解析兜底路径：同时解除原始字节流扫描武装，避免双推进） */
+                sLibOpenIMU->uartcfgWaitOk = 0U;
+                sLibOpenIMU->uartcfgOkSeen = 0U;
+                sLibOpenIMU->uartcfgOkScan = 0U;
                 sLibOpenIMU_IO->setBaudrate(libOpenIMU_BaudValue[sLibOpenIMU->targetBaud]);
                 LIBOPENIMU_LOG("host baud switched to %lu\r\n",
                        (unsigned long)libOpenIMU_BaudValue[sLibOpenIMU->targetBaud]);
@@ -727,16 +824,16 @@ typedef struct
  */
 static const IMU_TokenMap_TypeDef IMU_TokenTable[] =
 {
-    { IMU_RAW_QUAT_BASE,        "quat_base",        4 },
-    { IMU_RAW_QUAT_ADDITIONAL,  "quat_additional",  4 },
-    { IMU_RAW_EULER_BASE,       "euler_base",       3 },
-    { IMU_RAW_EULER_ADDITIONAL, "euler_additional", 3 },
-    { IMU_RAW_ACCEL_RAW,        "accel_raw",        3 },
-    { IMU_RAW_ACCEL_CALI,       "accel_cali",       3 },
-    { IMU_RAW_GYRO_RAW,         "gyro_raw",         3 },
-    { IMU_RAW_GYRO_CALI,        "gyro_cali",        3 },
-    { IMU_RAW_MAG_RAW,          "mag_raw",          3 },
-    { IMU_RAW_MAG_CALI,         "mag_cali",         3 },
+    { IMU_QUAT_BASE,        "quat_base",        4 },
+    { IMU_QUAT_ADDITIONAL,  "quat_additional",  4 },
+    { IMU_EULER_BASE,       "euler_base",       3 },
+    { IMU_EULER_ADDITIONAL, "euler_additional", 3 },
+    { IMU_ACCEL_RAW,        "accel_raw",        3 },
+    { IMU_ACCEL_CALI,       "accel_cali",       3 },
+    { IMU_GYRO_RAW,         "gyro_raw",         3 },
+    { IMU_GYRO_CALI,        "gyro_cali",        3 },
+    { IMU_MAG_RAW,          "mag_raw",          3 },
+    { IMU_MAG_CALI,         "mag_cali",         3 },
 };
 #define IMU_TOKEN_TABLE_SIZE ( sizeof( IMU_TokenTable ) / sizeof( IMU_TokenTable[0] ) )
 
@@ -744,7 +841,7 @@ static const IMU_TokenMap_TypeDef IMU_TokenTable[] =
  * @brief Normalize the IMU_rawType bitmask and store frame length only | 归一化IMU_rawType位掩码并存储期望帧长
  * @param rawType Selected token bitmask | 选中的 token 位掩码
  * @return void
- * @note Illegal masks are safely resolved: empty→IMU_RAW_ALL, multiple attitude→quat_additional,
+ * @note Illegal masks are safely resolved: empty→IMU_ALL, multiple attitude→quat_additional,
  *       no attitude→prepend quat_additional. AT commands / expected strings are NOT stored here;
  *       they are generated on demand during the init state machine (stack buffers), so no
  *       configuration-only RAM stays resident in libOpenIMU_TypeDef. | 非法位掩码安全回退（空→全选、多姿态→quat_additional、无姿态→补quat_additional）；AT命令与校验串不在此存储，由初始化状态机按需生成到栈缓冲，配置期临时数据不再常驻内存
@@ -757,28 +854,28 @@ static void libOpenIMU_ResolveUploadFormat(IMU_rawType rawType)
     /* 空组合安全策略：未选中任何数据组时回退全选（保持既有全量行为） */
     if (rawType == 0)
     {
-        LIBOPENIMU_LOG("IMU_rawType=0, fallback to IMU_RAW_ALL.\r\n");
-        rawType = IMU_RAW_ALL;
+        LIBOPENIMU_LOG("IMU_rawType=0, fallback to IMU_ALL.\r\n");
+        rawType = IMU_ALL;
     }
 
     /* 显式姿态位计数（互斥校验） */
-    attitudeCount = (uint8_t)( ((rawType & IMU_RAW_QUAT_BASE)        ? 1 : 0)
-                             + ((rawType & IMU_RAW_QUAT_ADDITIONAL)  ? 1 : 0)
-                             + ((rawType & IMU_RAW_EULER_BASE)       ? 1 : 0)
-                             + ((rawType & IMU_RAW_EULER_ADDITIONAL) ? 1 : 0) );
+    attitudeCount = (uint8_t)( ((rawType & IMU_QUAT_BASE)        ? 1 : 0)
+                             + ((rawType & IMU_QUAT_ADDITIONAL)  ? 1 : 0)
+                             + ((rawType & IMU_EULER_BASE)       ? 1 : 0)
+                             + ((rawType & IMU_EULER_ADDITIONAL) ? 1 : 0) );
 
     if (attitudeCount > 1)
     {
         /* 多个姿态 token：模组只允许一个，回退为 quat_additional */
         LIBOPENIMU_LOG("multiple attitude tokens, fallback to quat_additional.\r\n");
-        rawType &= ~IMU_RAW_ATTITUDE_MASK;
-        rawType |= IMU_RAW_QUAT_ADDITIONAL;
+        rawType &= ~IMU_ATTITUDE_MASK;
+        rawType |= IMU_QUAT_ADDITIONAL;
     }
     else if (attitudeCount == 0)
     {
         /* 有附加传感器但无姿态位：模组要求必须含姿态 token，否则其它数据无法读取，补 quat_additional */
         LIBOPENIMU_LOG("no attitude token, prepend quat_additional.\r\n");
-        rawType |= IMU_RAW_QUAT_ADDITIONAL;
+        rawType |= IMU_QUAT_ADDITIONAL;
     }
     sLibOpenIMU->IMU_rawType = rawType;
 
@@ -868,6 +965,40 @@ static uint64_t libOpenIMU_TmrElapsedUs(uint64_t startUs)
     return sLibOpenIMU_IO->getUs() - startUs;
 }
 
+/**
+ * @brief Stamp a frame with the host receive time | 为帧打上主机接收时间戳
+ * @details timestampMs is taken from getTickMs; RTC hour/minute/second/millisecond
+ *          fields come from the optional getTime callback — all zero when the
+ *          callback is missing or RTC is not ready (returns 0). | timestampMs
+ *          取自 getTickMs；RTC 时/分/秒/毫秒取自可选 getTime 回调，回调缺失或
+ *          RTC 未就绪（返回 0）时全 0
+ * @param pFrame Target frame | 目标帧指针
+ * @return void
+ */
+static void libOpenIMU_FrameStamp(libOpenIMU_Frame *pFrame)
+{
+    pFrame->timestampMs = sLibOpenIMU_IO->getTickMs();
+
+    pFrame->rtcHour = 0U;
+    pFrame->rtcMinute = 0U;
+    pFrame->rtcSecond = 0U;
+    pFrame->rtcMillisecond = 0U;
+
+    if (sLibOpenIMU_IO->getTime != NULL)
+    {
+        if (sLibOpenIMU_IO->getTime(&pFrame->rtcHour, &pFrame->rtcMinute,
+                                    &pFrame->rtcSecond,
+                                    &pFrame->rtcMillisecond) == 0U)
+        {
+            /* RTC 未就绪（返回 0）：清零回退 */
+            pFrame->rtcHour = 0U;
+            pFrame->rtcMinute = 0U;
+            pFrame->rtcSecond = 0U;
+            pFrame->rtcMillisecond = 0U;
+        }
+    }
+}
+
 /* === 字符串（STRING）格式解析 === */
 /**
  * @brief Copy n floats from values (starting at *idx) into dst | 从values（*idx起）复制n个float到dst
@@ -884,7 +1015,11 @@ static void libOpenIMU_DispatchCopy(const float *values, int *idx, float *dst, u
 /**
  * @brief Dispatch parsed float values into libOpenIMU_Frame by the fixed token order | 按固定token顺序把解析值分发到libOpenIMU_Frame各字段
  * @details Order matches the module output order (attitude → accel_raw → accel_cali → gyro_raw → gyro_cali → mag_raw → mag_cali).
- *          Only the tokens selected in IMU_rawType are filled; unselected groups stay 0 (zeroed at init) | 顺序与模组输出一致；仅填充IMU_rawType选中的token，未选中组保持0
+ *          Each selected token is written into its one-to-one frame field
+ *          (field name = token name minus the IMU_ prefix); unselected
+ *          fields stay 0 (zeroed at init). | 顺序与模组输出一致；每个 token
+ *          写入与之一一对应的帧字段（字段名 = token 去 IMU_ 前缀），未选中
+ *          字段保持 0
  * @param values Parsed float array | 解析后的float数组
  * @param idx Pointer to the read offset (advanced) | 读取偏移（自动推进）
  * @return void
@@ -893,47 +1028,47 @@ static void libOpenIMU_DispatchTokens(const float *values, int *idx, libOpenIMU_
 {
     IMU_rawType rt = sLibOpenIMU->IMU_rawType;
 
-    /* 姿态 token（互斥，已由 BuildUploadFormat 校验） */
-    if (rt & IMU_RAW_QUAT_BASE)
+    /* 姿态 token（互斥，已由 BuildUploadFormat 校验）：写入对应 token 的专属字段 */
+    if (rt & IMU_QUAT_BASE)
     {
-        libOpenIMU_DispatchCopy(values, idx, pFrame->quat_wxyz, 4);
+        libOpenIMU_DispatchCopy(values, idx, pFrame->quat_base, 4);
     }
-    if (rt & IMU_RAW_QUAT_ADDITIONAL)
+    if (rt & IMU_QUAT_ADDITIONAL)
     {
-        libOpenIMU_DispatchCopy(values, idx, pFrame->quat_wxyz, 4);
+        libOpenIMU_DispatchCopy(values, idx, pFrame->quat_additional, 4);
     }
-    if (rt & IMU_RAW_EULER_BASE)
+    if (rt & IMU_EULER_BASE)
     {
-        libOpenIMU_DispatchCopy(values, idx, pFrame->euler_deg, 3);
+        libOpenIMU_DispatchCopy(values, idx, pFrame->euler_base, 3);
     }
-    if (rt & IMU_RAW_EULER_ADDITIONAL)
+    if (rt & IMU_EULER_ADDITIONAL)
     {
-        libOpenIMU_DispatchCopy(values, idx, pFrame->euler_deg, 3);
+        libOpenIMU_DispatchCopy(values, idx, pFrame->euler_additional, 3);
     }
     /* 附加传感器：raw 与 cali */
-    if (rt & IMU_RAW_ACCEL_RAW)
+    if (rt & IMU_ACCEL_RAW)
     {
-        libOpenIMU_DispatchCopy(values, idx, pFrame->accel_raw_g, 3);
+        libOpenIMU_DispatchCopy(values, idx, pFrame->accel_raw, 3);
     }
-    if (rt & IMU_RAW_ACCEL_CALI)
+    if (rt & IMU_ACCEL_CALI)
     {
-        libOpenIMU_DispatchCopy(values, idx, pFrame->accel_g, 3);
+        libOpenIMU_DispatchCopy(values, idx, pFrame->accel_cali, 3);
     }
-    if (rt & IMU_RAW_GYRO_RAW)
+    if (rt & IMU_GYRO_RAW)
     {
-        libOpenIMU_DispatchCopy(values, idx, pFrame->gyro_raw_dps, 3);
+        libOpenIMU_DispatchCopy(values, idx, pFrame->gyro_raw, 3);
     }
-    if (rt & IMU_RAW_GYRO_CALI)
+    if (rt & IMU_GYRO_CALI)
     {
-        libOpenIMU_DispatchCopy(values, idx, pFrame->gyro_dps, 3);
+        libOpenIMU_DispatchCopy(values, idx, pFrame->gyro_cali, 3);
     }
-    if (rt & IMU_RAW_MAG_RAW)
+    if (rt & IMU_MAG_RAW)
     {
-        libOpenIMU_DispatchCopy(values, idx, pFrame->mag_raw_uT, 3);
+        libOpenIMU_DispatchCopy(values, idx, pFrame->mag_raw, 3);
     }
-    if (rt & IMU_RAW_MAG_CALI)
+    if (rt & IMU_MAG_CALI)
     {
-        libOpenIMU_DispatchCopy(values, idx, pFrame->mag_uT, 3);
+        libOpenIMU_DispatchCopy(values, idx, pFrame->mag_cali, 3);
     }
 }
 
@@ -982,7 +1117,7 @@ static bool libOpenIMU_ParseFrame(const char *line)
         return false;
     }
 
-    sLibOpenIMU->frame.timestampMs = sLibOpenIMU_IO->getTickMs();
+    libOpenIMU_FrameStamp(&sLibOpenIMU->frame);
     sLibOpenIMU->lastFrameTickMs = sLibOpenIMU->frame.timestampMs;
 
     /* 按固定 token 顺序分发到被选中组，未选中组保持 0（初始化已清零） */
@@ -1052,7 +1187,7 @@ static void libOpenIMU_ParseHexFrameData(libOpenIMU_Frame *pFrame, const uint8_t
         off += 4;
     }
 
-    pFrame->timestampMs = sLibOpenIMU_IO->getTickMs();
+    libOpenIMU_FrameStamp(pFrame);
 
     /* 按固定 token 顺序分发到被选中组，未选中组保持 0 */
     libOpenIMU_DispatchTokens(values, &idx, pFrame);
@@ -1074,13 +1209,15 @@ static bool libOpenIMU_HexFramePlausible(const libOpenIMU_Frame *pFrame)
     const float *f;
 
     /* NaN 检测（x != x）+ 各被选组幅值平方上界（同时排除 inf 与离谱值） */
-    if (rt & ( IMU_RAW_QUAT_BASE | IMU_RAW_QUAT_ADDITIONAL ))
+    if (rt & ( IMU_QUAT_BASE | IMU_QUAT_ADDITIONAL ))
     {
         float n2 = 0.0f;
+        /* 姿态 token 互斥：按被选 token 取对应的专属字段 */
+        const float *q = ( rt & IMU_QUAT_BASE ) ? pFrame->quat_base : pFrame->quat_additional;
 
         for (uint8_t i = 0U; i < 4U; i++)
         {
-            f = &pFrame->quat_wxyz[i];
+            f = &q[i];
             if (( *f != *f ) || ( *f > 8.0f ) || ( *f < -8.0f ))
             {
                 return false;
@@ -1092,20 +1229,22 @@ static bool libOpenIMU_HexFramePlausible(const libOpenIMU_Frame *pFrame)
             return false;
         }
     }
-    if (rt & ( IMU_RAW_EULER_BASE | IMU_RAW_EULER_ADDITIONAL ))
+    if (rt & ( IMU_EULER_BASE | IMU_EULER_ADDITIONAL ))
     {
+        const float *e = ( rt & IMU_EULER_BASE ) ? pFrame->euler_base : pFrame->euler_additional;
+
         for (uint8_t i = 0U; i < 3U; i++)
         {
-            f = &pFrame->euler_deg[i];
+            f = &e[i];
             if (( *f != *f ) || ( *f > 400.0f ) || ( *f < -400.0f ))
             {
                 return false;
             }
         }
     }
-    if (rt & ( IMU_RAW_ACCEL_RAW | IMU_RAW_ACCEL_CALI ))
+    if (rt & ( IMU_ACCEL_RAW | IMU_ACCEL_CALI ))
     {
-        const float *a = ( rt & IMU_RAW_ACCEL_RAW ) ? pFrame->accel_raw_g : pFrame->accel_g;
+        const float *a = ( rt & IMU_ACCEL_RAW ) ? pFrame->accel_raw : pFrame->accel_cali;
         float n2 = 0.0f;
 
         for (uint8_t i = 0U; i < 3U; i++)
@@ -1121,9 +1260,9 @@ static bool libOpenIMU_HexFramePlausible(const libOpenIMU_Frame *pFrame)
             return false;
         }
     }
-    if (rt & ( IMU_RAW_GYRO_RAW | IMU_RAW_GYRO_CALI ))
+    if (rt & ( IMU_GYRO_RAW | IMU_GYRO_CALI ))
     {
-        const float *g = ( rt & IMU_RAW_GYRO_RAW ) ? pFrame->gyro_raw_dps : pFrame->gyro_dps;
+        const float *g = ( rt & IMU_GYRO_RAW ) ? pFrame->gyro_raw : pFrame->gyro_cali;
         float n2 = 0.0f;
 
         for (uint8_t i = 0U; i < 3U; i++)
@@ -1139,9 +1278,9 @@ static bool libOpenIMU_HexFramePlausible(const libOpenIMU_Frame *pFrame)
             return false;
         }
     }
-    if (rt & ( IMU_RAW_MAG_RAW | IMU_RAW_MAG_CALI ))
+    if (rt & ( IMU_MAG_RAW | IMU_MAG_CALI ))
     {
-        const float *m = ( rt & IMU_RAW_MAG_RAW ) ? pFrame->mag_raw_uT : pFrame->mag_uT;
+        const float *m = ( rt & IMU_MAG_RAW ) ? pFrame->mag_raw : pFrame->mag_cali;
         float n2 = 0.0f;
 
         for (uint8_t i = 0U; i < 3U; i++)
@@ -1369,6 +1508,11 @@ void libOpenIMU_Init(libOpenIMU_IO *pIo, libOpenIMU_TypeDef *pInst, libOpenIMU_U
     /* 保存目标波特率（UNKNOWN=不更改，保持探测值）；SET_BAUDRATE 状态按此配置模组波特率 */
     sLibOpenIMU->targetBaud = targetBaud;
 
+    /* 主机端初始化完成标志（仅表示实例/IO 就绪，不代表从机在线）；
+     * 实时数据帧打印开关默认开启 */
+    sLibOpenIMU->hostInited = 1U;
+    sLibOpenIMU->dataPrintEnable = 1U;
+
     libOpenIMU_SetState(LIBOPENIMU_STATE_INIT);
 }
 
@@ -1380,6 +1524,8 @@ void libOpenIMU_Init(libOpenIMU_IO *pIo, libOpenIMU_TypeDef *pInst, libOpenIMU_U
  */
 libOpenIMU_Error libOpenIMU_Poll(void)
 {
+    libOpenIMU_Error ret = LIBOPENIMU_OK;
+
     switch (sLibOpenIMU->state)
     {
     case LIBOPENIMU_STATE_INIT:
@@ -1401,7 +1547,8 @@ libOpenIMU_Error libOpenIMU_Poll(void)
     case LIBOPENIMU_STATE_SET_UPLOADFORMAT:
     case LIBOPENIMU_STATE_VERIFY_UPLOADFORMAT:
     case LIBOPENIMU_STATE_SET_REQUEST_MEASUREMENT:
-        return libOpenIMU_InitStep();
+        ret = libOpenIMU_InitStep();
+        break;
 
     case LIBOPENIMU_STATE_MEASUREMENT:
         /* 数据看门狗：连续 LIBOPENIMU_DATA_TIMEOUT_MS 未解析到帧（模组断电/
@@ -1420,7 +1567,30 @@ libOpenIMU_Error libOpenIMU_Poll(void)
         libOpenIMU_SetState(LIBOPENIMU_STATE_INIT);
         break;
     }
-    return LIBOPENIMU_OK;
+
+    /* 错误码边沿统计与限频日志：非 OK 累计计数；进入错误时记录一次、
+     * 恢复时记录一次，避免堆持续紧张时每轮刷屏 */
+    if (ret != LIBOPENIMU_OK)
+    {
+        if (sLibOpenIMU->pollErrCount < 0xFFFFFFFFUL)
+        {
+            sLibOpenIMU->pollErrCount++;
+        }
+        if (sLibOpenIMU->pollErrActive == 0U)
+        {
+            sLibOpenIMU->pollErrActive = 1U;
+            LIBOPENIMU_LOG("poll err=%u, skipped this round (auto retry), count=%lu\r\n",
+                   (unsigned int)ret, sLibOpenIMU->pollErrCount);
+        }
+    }
+    else if (sLibOpenIMU->pollErrActive != 0U)
+    {
+        sLibOpenIMU->pollErrActive = 0U;
+        LIBOPENIMU_LOG("poll recovered, err count total=%lu\r\n",
+               sLibOpenIMU->pollErrCount);
+    }
+
+    return ret;
 }
 
 /**
@@ -1460,63 +1630,75 @@ void libOpenIMU_PrintFrameGroups( const libOpenIMU_Frame *pFrame )
         return;
     }
 
-    if ( rt & ( IMU_RAW_QUAT_BASE | IMU_RAW_QUAT_ADDITIONAL ) )
+    if ( rt & IMU_QUAT_BASE )
     {
-        printf( "%squat_%s:w=%.4f x=%.4f y=%.4f z=%.4f",
+        printf( "%squat_base:w=%.4f x=%.4f y=%.4f z=%.4f",
                 ( sep++ ) ? " | " : "",
-                ( rt & IMU_RAW_QUAT_BASE ) ? "base" : "additional",
-                pFrame->quat_wxyz[0], pFrame->quat_wxyz[1],
-                pFrame->quat_wxyz[2], pFrame->quat_wxyz[3] );
+                pFrame->quat_base[0], pFrame->quat_base[1],
+                pFrame->quat_base[2], pFrame->quat_base[3] );
     }
-    if ( rt & ( IMU_RAW_EULER_BASE | IMU_RAW_EULER_ADDITIONAL ) )
+    if ( rt & IMU_QUAT_ADDITIONAL )
     {
-        printf( "%seuler_%s:x=%.3f y=%.3f z=%.3f",
+        printf( "%squat_additional:w=%.4f x=%.4f y=%.4f z=%.4f",
                 ( sep++ ) ? " | " : "",
-                ( rt & IMU_RAW_EULER_BASE ) ? "base" : "additional",
-                pFrame->euler_deg[0], pFrame->euler_deg[1],
-                pFrame->euler_deg[2] );
+                pFrame->quat_additional[0], pFrame->quat_additional[1],
+                pFrame->quat_additional[2], pFrame->quat_additional[3] );
     }
-    if ( rt & IMU_RAW_ACCEL_RAW )
+    if ( rt & IMU_EULER_BASE )
+    {
+        printf( "%seuler_base:x=%.3f y=%.3f z=%.3f",
+                ( sep++ ) ? " | " : "",
+                pFrame->euler_base[0], pFrame->euler_base[1],
+                pFrame->euler_base[2] );
+    }
+    if ( rt & IMU_EULER_ADDITIONAL )
+    {
+        printf( "%seuler_additional:x=%.3f y=%.3f z=%.3f",
+                ( sep++ ) ? " | " : "",
+                pFrame->euler_additional[0], pFrame->euler_additional[1],
+                pFrame->euler_additional[2] );
+    }
+    if ( rt & IMU_ACCEL_RAW )
     {
         printf( "%saccel_raw:x=%.3f y=%.3f z=%.3f",
                 ( sep++ ) ? " | " : "",
-                pFrame->accel_raw_g[0], pFrame->accel_raw_g[1],
-                pFrame->accel_raw_g[2] );
+                pFrame->accel_raw[0], pFrame->accel_raw[1],
+                pFrame->accel_raw[2] );
     }
-    if ( rt & IMU_RAW_ACCEL_CALI )
+    if ( rt & IMU_ACCEL_CALI )
     {
         printf( "%saccel_cali:x=%.3f y=%.3f z=%.3f",
                 ( sep++ ) ? " | " : "",
-                pFrame->accel_g[0], pFrame->accel_g[1],
-                pFrame->accel_g[2] );
+                pFrame->accel_cali[0], pFrame->accel_cali[1],
+                pFrame->accel_cali[2] );
     }
-    if ( rt & IMU_RAW_GYRO_RAW )
+    if ( rt & IMU_GYRO_RAW )
     {
         printf( "%sgyro_raw:x=%.3f y=%.3f z=%.3f",
                 ( sep++ ) ? " | " : "",
-                pFrame->gyro_raw_dps[0], pFrame->gyro_raw_dps[1],
-                pFrame->gyro_raw_dps[2] );
+                pFrame->gyro_raw[0], pFrame->gyro_raw[1],
+                pFrame->gyro_raw[2] );
     }
-    if ( rt & IMU_RAW_GYRO_CALI )
+    if ( rt & IMU_GYRO_CALI )
     {
         printf( "%sgyro_cali:x=%.3f y=%.3f z=%.3f",
                 ( sep++ ) ? " | " : "",
-                pFrame->gyro_dps[0], pFrame->gyro_dps[1],
-                pFrame->gyro_dps[2] );
+                pFrame->gyro_cali[0], pFrame->gyro_cali[1],
+                pFrame->gyro_cali[2] );
     }
-    if ( rt & IMU_RAW_MAG_RAW )
+    if ( rt & IMU_MAG_RAW )
     {
         printf( "%smag_raw:x=%.3f y=%.3f z=%.3f",
                 ( sep++ ) ? " | " : "",
-                pFrame->mag_raw_uT[0], pFrame->mag_raw_uT[1],
-                pFrame->mag_raw_uT[2] );
+                pFrame->mag_raw[0], pFrame->mag_raw[1],
+                pFrame->mag_raw[2] );
     }
-    if ( rt & IMU_RAW_MAG_CALI )
+    if ( rt & IMU_MAG_CALI )
     {
         printf( "%smag_cali:x=%.3f y=%.3f z=%.3f",
                 ( sep++ ) ? " | " : "",
-                pFrame->mag_uT[0], pFrame->mag_uT[1],
-                pFrame->mag_uT[2] );
+                pFrame->mag_cali[0], pFrame->mag_cali[1],
+                pFrame->mag_cali[2] );
     }
 }
 

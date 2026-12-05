@@ -190,7 +190,7 @@ void libOpenIMU_Portable_Init( libOpenIMU_UploadFormat uploadFormat, IMU_rawType
 
 1. **上电后**（对应本工程 `main.c` 的 IMUSample_task 初始化段）调用一次：
    ```c
-   libOpenIMU_Portable_Init( LIBOPENIMU_UPLOAD_FORMAT_HEX, IMU_RAW_ALL, LIBOPENIMU_BAUD_3000000 );  /* IMU_RAW_ALL=四组全量；targetBaud 传具体值（如 LIBOPENIMU_BAUD_3000000）即把模组配置为目标波特率，传 LIBOPENIMU_BAUD_UNKNOWN 保持探测值 */
+   libOpenIMU_Portable_Init( LIBOPENIMU_UPLOAD_FORMAT_HEX, IMU_ALL, LIBOPENIMU_BAUD_3000000 );  /* IMU_ALL=四组全量；targetBaud 传具体值（如 LIBOPENIMU_BAUD_3000000）即把模组配置为目标波特率，传 LIBOPENIMU_BAUD_UNKNOWN 保持探测值 */
    ```
    - 内部完成开机流程：**断电 → 等待 100ms → 打开 UART6 → 上电 → 等待模组初始化（`bootInitDelayMs`，默认 300ms）** → `libOpenIMU_Init( &gLibOpenIMU_IO, &gLibOpenIMU, uploadFormat, IMU_rawType, targetBaud )`；
    - `libOpenIMU_Init` 只保存 `uploadFormat`、`IMU_rawType` 与 `targetBaud`，按 `IMU_rawType` 计算期望帧长，并把状态机复位到 `LIBOPENIMU_STATE_INIT`；**波特率探测不再阻塞执行**——首次 `Poll` 后由 `DETECT_BAUDRATE` 状态非阻塞完成（逐档经 `setBaudrate` 切换主机串口、发 `AT\r\n` 等待 `\r\nOK\r\n`，每档 100 ms，候选从上一次已知波特率开始，整轮失败从头继续），命中后主机串口即保持在该波特率，随后自动完成 config 模式 → 按需配置目标波特率 → 继续配置；
@@ -201,7 +201,7 @@ void libOpenIMU_Portable_Init( libOpenIMU_UploadFormat uploadFormat, IMU_rawType
    libOpenIMU_Poll();
    ```
    - 内部是**非阻塞状态机**：开机自动完成 config 模式 → （可选）设置目标波特率 → LED 关闭 → 设置上传格式 → 校验 → 进入 requestMeasurement 稳态；
-   - 上传格式内容按 `IMU_rawType` 动态生成新格式 token（`quat_base`/`quat_additional`、`accel_cali`、`gyro_cali`、`mag_cali`）；姿态 token 必须在 `IMU_rawType` 中显式指定（如 `XFPK_Base`→`IMU_RAW_QUAT_BASE`，`XFPK_Additional`→`IMU_RAW_QUAT_ADDITIONAL`）；
+   - 上传格式内容按 `IMU_rawType` 动态生成新格式 token（`quat_base`/`quat_additional`、`accel_cali`、`gyro_cali`、`mag_cali`）；姿态 token 必须在 `IMU_rawType` 中显式指定（如 `XFPK_Base`→`IMU_QUAT_BASE`，`XFPK_Additional`→`IMU_QUAT_ADDITIONAL`）；
    - 稳态下每次 `Poll` 发送 `AT+requestFrame` 并等待 ≤3ms 解析一帧。
    - 初始化阶段（非 MEASUREMENT）命令发送受 **100ms 最小发送间隔**（`LIBOPENIMU_CMD_SEND_INTERVAL_MS`）节流，给模组反应时间；重试/状态间不会立即连发。
    - 无需额外延时/定时器调度，直接放进你的采样循环即可。
@@ -212,8 +212,12 @@ void libOpenIMU_Portable_Init( libOpenIMU_UploadFormat uploadFormat, IMU_rawType
 libOpenIMU_Frame frame;
 if ( libOpenIMU_GetFrame( &frame ) )
 {
-    /* frame.quat_wxyz[4] / accel_g[3] / gyro_dps[3] / mag_uT[3] */
-    /* frame.timestampMs 为收到该帧的 ms 时间戳 */
+    /* 帧字段与 IMU_rawType token 一一对应（字段名 = token 去 IMU_ 前缀）：
+     * frame.quat_base[4]/quat_additional[4]/euler_base[3]/euler_additional[3]/
+     * accel_raw[3]/accel_cali[3]/gyro_raw[3]/gyro_cali[3]/mag_raw[3]/mag_cali[3]，
+     * 仅初始化选中的 token 字段被填充，其余保持 0（姿态 token 互斥） */
+    /* frame.timestampMs 为收到该帧的 ms 时间戳；rtcHour/rtcMinute/rtcSecond/
+     * rtcMillisecond 为 RTC 时分秒毫秒（getTime 回调缺失或未就绪时全 0） */
 }
 /* 调试打印：libOpenIMU_PrintFrame(); */
 ```
@@ -281,7 +285,7 @@ SET_CONFIG_MODE（AT+MODE=config，进入 config 模式——AT+UARTCFG 仅 conf
 | 配置 | 位置 | 说明 |
 |------|------|------|
 | 上传格式 | `libOpenIMU_Init`/`libOpenIMU_Portable_Init` 的 `uploadFormat` 参数（`LIBOPENIMU_UPLOAD_FORMAT_STRING` / `LIBOPENIMU_UPLOAD_FORMAT_HEX`） | 字符串 CSV 或二进制 JustFloat（帧内容/长度随 `IMU_rawType` 变化）；运行时选择 |
-| 上传内容组合 | `libOpenIMU_Init`/`libOpenIMU_Portable_Init` 的 `IMU_rawType` 参数（位域：姿态必须显式选一个 `IMU_RAW_QUAT_BASE/QUAT_ADDITIONAL/EULER_BASE/EULER_ADDITIONAL`，附加传感器 `IMU_RAW_ACCEL_RAW/CALI`、`IMU_RAW_GYRO_RAW/CALI`、`IMU_RAW_MAG_RAW/CALI`，可按位或；`IMU_RAW_ALL`=quat_additional 全量） | 决定上传哪几组数据：上传命令串、校验串、期望 float 个数与二进制帧长均按位掩码运行时生成；未选中组在 `libOpenIMU_Frame` 中保持 0 |
+| 上传内容组合 | `libOpenIMU_Init`/`libOpenIMU_Portable_Init` 的 `IMU_rawType` 参数（位域：姿态必须显式选一个 `IMU_QUAT_BASE/QUAT_ADDITIONAL/EULER_BASE/EULER_ADDITIONAL`，附加传感器 `IMU_ACCEL_RAW/CALI`、`IMU_GYRO_RAW/CALI`、`IMU_MAG_RAW/CALI`，可按位或；`IMU_ALL`=quat_additional 全量） | 决定上传哪几组数据：上传命令串、校验串、期望 float 个数与二进制帧长均按位掩码运行时生成；未选中组在 `libOpenIMU_Frame` 中保持 0 |
 | 波特率探测 | `libOpenIMU_IO.setBaudrate`（`libopenimu.c` 的 `DETECT_BAUDRATE` 状态，非阻塞） | 逐候选发 `AT\r\n` 探测模组当前波特率（每档 100 ms）；开机与稳态数据超时（1000 ms 无帧）恢复共用；`setBaudrate==NULL` 时跳过探测，按既有波特率继续 |
 | 目标波特率 | `libOpenIMU_Init`/`libOpenIMU_Portable_Init` 的 `targetBaud` 参数（`libOpenIMU_BaudRate` 枚举） | 探测后把模组波特率配置为目标值（`SET_BAUDRATE` 状态，参照 `ATCMD.md` §1.2）；传 `LIBOPENIMU_BAUD_UNKNOWN` 或目标==探测值时跳过 |
 | 发送间隔 | `LIBOPENIMU_CMD_SEND_INTERVAL_MS`（`libopenimu.c`，默认 100） | 初始化阶段（非 MEASUREMENT）两次 AT 命令发送的最小间隔 ms，给模组反应时间，避免立即重试/连发 |

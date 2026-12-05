@@ -54,23 +54,23 @@ typedef enum {
  *   附加传感器：accel/gyro/mag 的 raw 与 cali
  */
 typedef enum IMU_rawType_e {
-	IMU_RAW_QUAT_BASE        = ( 1 << 0 ),  /**< 游戏旋转矢量四元数 quat_base（4 个 float） */
-	IMU_RAW_QUAT_ADDITIONAL  = ( 1 << 1 ),  /**< 标准旋转矢量四元数 quat_additional（4 个 float） */
-	IMU_RAW_EULER_BASE       = ( 1 << 2 ),  /**< 游戏旋转矢量欧拉角 euler_base（3 个 float） */
-	IMU_RAW_EULER_ADDITIONAL = ( 1 << 3 ),  /**< 标准旋转矢量欧拉角 euler_additional（3 个 float） */
-	IMU_RAW_ACCEL_RAW        = ( 1 << 4 ),  /**< 加速度计原始值 accel_raw（3 个 float） */
-	IMU_RAW_ACCEL_CALI       = ( 1 << 5 ),  /**< 加速度计校准值 accel_cali（3 个 float） */
-	IMU_RAW_GYRO_RAW         = ( 1 << 6 ),  /**< 陀螺仪原始值 gyro_raw（3 个 float） */
-	IMU_RAW_GYRO_CALI        = ( 1 << 7 ),  /**< 陀螺仪校准值 gyro_cali（3 个 float） */
-	IMU_RAW_MAG_RAW          = ( 1 << 8 ),  /**< 磁力计原始值 mag_raw（3 个 float） */
-	IMU_RAW_MAG_CALI         = ( 1 << 9 ),  /**< 磁力计校准值 mag_cali（3 个 float） */
-	IMU_RAW_ALL              = ( IMU_RAW_QUAT_ADDITIONAL | IMU_RAW_ACCEL_CALI | IMU_RAW_GYRO_CALI | IMU_RAW_MAG_CALI )  /**< 全量（quat_additional + cali 三件套） */
+	IMU_QUAT_BASE        = ( 1 << 0 ),  /**< 游戏旋转矢量四元数 quat_base（4 个 float） */
+	IMU_QUAT_ADDITIONAL  = ( 1 << 1 ),  /**< 标准旋转矢量四元数 quat_additional（4 个 float） */
+	IMU_EULER_BASE       = ( 1 << 2 ),  /**< 游戏旋转矢量欧拉角 euler_base（3 个 float） */
+	IMU_EULER_ADDITIONAL = ( 1 << 3 ),  /**< 标准旋转矢量欧拉角 euler_additional（3 个 float） */
+	IMU_ACCEL_RAW        = ( 1 << 4 ),  /**< 加速度计原始值 accel_raw（3 个 float） */
+	IMU_ACCEL_CALI       = ( 1 << 5 ),  /**< 加速度计校准值 accel_cali（3 个 float） */
+	IMU_GYRO_RAW         = ( 1 << 6 ),  /**< 陀螺仪原始值 gyro_raw（3 个 float） */
+	IMU_GYRO_CALI        = ( 1 << 7 ),  /**< 陀螺仪校准值 gyro_cali（3 个 float） */
+	IMU_MAG_RAW          = ( 1 << 8 ),  /**< 磁力计原始值 mag_raw（3 个 float） */
+	IMU_MAG_CALI         = ( 1 << 9 ),  /**< 磁力计校准值 mag_cali（3 个 float） */
+	IMU_ALL              = ( IMU_QUAT_ADDITIONAL | IMU_ACCEL_CALI | IMU_GYRO_CALI | IMU_MAG_CALI )  /**< 全量（quat_additional + cali 三件套） */
 }IMU_rawType;
 
-/** @def IMU_RAW_ATTITUDE_MASK
+/** @def IMU_ATTITUDE_MASK
  * @brief 显式姿态 token 位掩码（互斥，只能选一个）
  */
-#define IMU_RAW_ATTITUDE_MASK ( IMU_RAW_QUAT_BASE | IMU_RAW_QUAT_ADDITIONAL | IMU_RAW_EULER_BASE | IMU_RAW_EULER_ADDITIONAL )
+#define IMU_ATTITUDE_MASK ( IMU_QUAT_BASE | IMU_QUAT_ADDITIONAL | IMU_EULER_BASE | IMU_EULER_ADDITIONAL )
 
 /** @brief OpenIMU 模组支持的 UART 波特率（与 AT+UARTCFG 取值一致） */
 typedef enum {
@@ -115,19 +115,30 @@ typedef enum {
  * @{
  */
 
-/** @brief OpenIMU BNO086 一帧已解析数据 */
+/** @brief OpenIMU BNO086 一帧已解析数据
+ * @details 数据字段与 IMU_rawType_e 的 token 一一对应，字段名 = token 名去
+ *          IMU_ 前缀（IMU_QUAT_BASE→quat_base、IMU_ACCEL_CALI→accel_cali...）。
+ *          姿态 token 互斥（初始化时校验归一化），帧内只填充被选中的那个
+ *          姿态字段，未选中的字段保持 0。
+ */
 #pragma pack(1)
 typedef struct
 {
 	uint32_t timestampMs;        /*!< 接收到该帧的时间 ms */
-	float    quat_wxyz[4];       /*!< 四元数 w,x,y,z（quat_base / quat_additional） */
-	float    euler_deg[3];       /*!< 欧拉角 x,y,z（°）（euler_base / euler_additional） */
-	float    accel_raw_g[3];     /*!< 加速度计原始值 x,y,z（g） */
-	float    accel_g[3];         /*!< 加速度计校准值 x,y,z（g） */
-	float    gyro_raw_dps[3];    /*!< 陀螺仪原始值 x,y,z（°/s） */
-	float    gyro_dps[3];        /*!< 陀螺仪校准值 x,y,z（°/s） */
-	float    mag_raw_uT[3];      /*!< 磁力计原始值 x,y,z（µT） */
-	float    mag_uT[3];          /*!< 磁力计校准值 x,y,z（µT） */
+	uint8_t  rtcHour;            /*!< 接收到该帧的 RTC 时（0-23） */
+	uint8_t  rtcMinute;          /*!< 接收到该帧的 RTC 分（0-59） */
+	uint8_t  rtcSecond;          /*!< 接收到该帧的 RTC 秒（0-59） */
+	uint16_t rtcMillisecond;     /*!< 接收到该帧的 RTC 毫秒（0-999） */
+	float    quat_base[4];        /*!< 四元数 w,x,y,z（IMU_QUAT_BASE） */
+	float    quat_additional[4];  /*!< 四元数 w,x,y,z（IMU_QUAT_ADDITIONAL） */
+	float    euler_base[3];       /*!< 欧拉角 x,y,z（°）（IMU_EULER_BASE） */
+	float    euler_additional[3]; /*!< 欧拉角 x,y,z（°）（IMU_EULER_ADDITIONAL） */
+	float    accel_raw[3];        /*!< 加速度计原始值 x,y,z（g）（IMU_ACCEL_RAW） */
+	float    accel_cali[3];       /*!< 加速度计校准值 x,y,z（g）（IMU_ACCEL_CALI） */
+	float    gyro_raw[3];         /*!< 陀螺仪原始值 x,y,z（°/s）（IMU_GYRO_RAW） */
+	float    gyro_cali[3];        /*!< 陀螺仪校准值 x,y,z（°/s）（IMU_GYRO_CALI） */
+	float    mag_raw[3];          /*!< 磁力计原始值 x,y,z（µT）（IMU_MAG_RAW） */
+	float    mag_cali[3];         /*!< 磁力计校准值 x,y,z（µT）（IMU_MAG_CALI） */
 }libOpenIMU_Frame;
 #pragma pack()
 
@@ -139,6 +150,7 @@ typedef struct
 {
 	uint32_t ( *getTickMs )( void );                     /*!< 获取当前毫秒（支持 32 位回绕） */
 	uint64_t ( *getUs )( void );                         /*!< 获取当前微秒（64 位单调递增，自开机起累计，不做 32 位截断） */
+	uint8_t ( *getTime )( uint8_t *hour, uint8_t *minute, uint8_t *second, uint16_t *millisecond ); /*!< 可选：获取当前时刻（RTC 时/分/秒/毫秒），供日志时间戳；为 NULL 或返回 0 时日志回退 getTickMs */
 	void ( *delayMs )( uint32_t ms );                    /*!< 延时等待（ms），基于 getTickMs 计时，由移植层实现 */
 	uint32_t ( *rxAvailable )( void );                   /*!< 串口可读字节数 */
 	uint32_t ( *read )( uint8_t *pBuf, uint32_t len );   /*!< 串口读，返回实际读取字节数 */
@@ -153,7 +165,7 @@ typedef struct
 
 /** @def LIBOPENIMU_RX_BUF_SIZE
  * @brief UART6 接收累积缓冲大小（缓存未成行/未成帧的数据）
- * @note 必须 >= LIBOPENIMU_LINE_BUF_SIZE（192）：IMU_RAW_ALL 的 13 个浮点
+ * @note 必须 >= LIBOPENIMU_LINE_BUF_SIZE（192）：IMU_ALL 的 13 个浮点
  *       字符串帧在带符号/小数时可能超过 128 字节，缓冲过小会丢掉行首字节，
  *       导致 '\n' 到达时行被截断、ParseFrame 数值不足而整帧被丢弃。
  * @note 缓冲同时是 HEX 模式的定帧缓冲：缓冲满时会丢弃最旧字节（破坏帧对齐），
@@ -185,30 +197,57 @@ typedef struct
 #define LIBOPENIMU_UPLOADFORMAT_BUF_SIZE (128)
 
 /** @brief OpenIMU 模块运行状态
- * 由 portable 层实例化，指针传入 libOpenIMU_Init
+ * 由 portable 层实例化，指针传入 libOpenIMU_Init；字段按功能分组：
+ * 主机端状态 → 配置 → 设备发现/波特率 → 初始化状态机 → UARTCFG 跟踪 →
+ * 稳态测量/数据看门狗 → 帧数据 → RX 累积缓冲 → 诊断与控制
  */
 #pragma pack(1)
 typedef struct
 {
+	/* ---- 主机端状态 ---- */
+	uint8_t hostInited;                    /*!< 主机端初始化完成标志：仅表示 libOpenIMU_Init 已执行、实例/IO 就绪；不代表从机在线（从机可达性看 DETECT_BAUDRATE 探测与 MEASUREMENT 看门狗，经 GetLastError/GetState 查询） */
+
+	/* ---- 配置（libOpenIMU_Init 参数） ---- */
+	libOpenIMU_UploadFormat uploadFormat;  /*!< 上传格式（字符串或十六进制） */
+	IMU_rawType IMU_rawType;               /*!< 上传内容组合位域（经 libOpenIMU_ResolveUploadFormat 安全回退归一化） */
+	libOpenIMU_BaudRate targetBaud;        /*!< 目标波特率；UNKNOWN=不更改，保持探测值 */
+	uint8_t dataPrintEnable;               /*!< 实时数据帧打印开关（默认 1；应用层打印行为开关，AT+IMUDATA 运行期控制） */
+	uint8_t frameFloatCount;               /*!< 期望 float 个数 = Σ 选中组 float 数 */
+	uint16_t hexFrameBytes;                /*!< 二进制帧字节数 = frameFloatCount * 4 */
+
+	/* ---- 设备发现与波特率 ---- */
+	libOpenIMU_BaudRate baud;              /*!< 探测到的模组当前波特率（DETECT_BAUDRATE 状态确定） */
+	uint8_t baudStep;                      /*!< SET_BAUDRATE 子步计数 / DETECT_BAUDRATE 当前探测候选索引 */
+
+	/* ---- 初始化状态机 ---- */
 	libOpenIMU_State state;                /*!< 当前状态 */
 	uint8_t retryCount;                    /*!< 当前状态重试计数 */
 	uint32_t stateStartMs;                 /*!< 进入当前状态的时刻 ms */
 	bool cmdPending;                       /*!< 当前状态已发送命令，等待响应 */
-	bool formatSeen;                       /*!< 校验状态：已看到期望的 +UploadFormat 行 */
+	bool formatSeen;                       /*!< VERIFY_UPLOADFORMAT：已看到期望的 +UploadFormat 行 */
+	uint32_t lastCmdSendMs;                /*!< 上一次向模组发送命令的时刻 ms（发送间隔节流用） */
+
+	/* ---- UARTCFG 跟踪（SET_BAUDRATE 子步 1） ---- */
+	uint8_t uartcfgWaitOk;                 /*!< 发出 AT+UARTCFG 后等待从机 OK */
+	uint8_t uartcfgOkSeen;                 /*!< 原始字节流中已确认 OK（模组切波特率后 OK 换行可能丢失，不依赖行解析） */
+	uint8_t uartcfgOkScan;                 /*!< OK 逐字节扫描中间状态：0=未匹配，1=已收到 'O' */
+	uint32_t uartcfgTargetBaud;            /*!< 等待确认的 UARTCFG 目标波特率值（主机切换用） */
+
+	/* ---- 稳态测量与数据看门狗 ---- */
+	uint32_t lastFrameTickMs;              /*!< 最近一次成功解析到帧的时刻 ms（连续 LIBOPENIMU_DATA_TIMEOUT_MS 无帧回到设备发现） */
+
+	/* ---- 帧数据 ---- */
 	bool frameValid;                       /*!< 最新帧是否有效 */
-	libOpenIMU_UploadFormat uploadFormat;  /*!< 上传格式（libOpenIMU_Init 参数传入） */
-	IMU_rawType IMU_rawType;               /*!< 上传内容组合位域（libOpenIMU_Init 参数传入，经安全回退归一化） */
-	uint8_t frameFloatCount;               /*!< 期望 float 个数 = Σ 选中组 float 数 */
-	uint16_t hexFrameBytes;                /*!< 二进制帧字节数 = frameFloatCount * 4 */
-	libOpenIMU_BaudRate baud;              /*!< 探测到的模组当前波特率（DETECT_BAUDRATE 状态探测确定） */
-	libOpenIMU_BaudRate targetBaud;        /*!< 目标波特率（libOpenIMU_Init 参数传入；UNKNOWN=不更改，保持探测值） */
-	uint8_t baudStep;                      /*!< SET_BAUDRATE 状态多步序列子步计数 / DETECT_BAUDRATE 状态当前探测候选索引 */
-	uint32_t lastCmdSendMs;                /*!< 上一次向模组发送命令的时间 ms（非 MEASUREMENT 发送间隔节流用） */
-	uint32_t lastFrameTickMs;              /*!< 最近一次成功解析到帧的时刻 ms（稳态数据超时恢复用） */
 	libOpenIMU_Frame frame;                /*!< 最新有效帧 */
+
+	/* ---- RX 累积缓冲 ---- */
 	uint8_t rxBuf[LIBOPENIMU_RX_BUF_SIZE]; /*!< UART6 接收累积缓冲 */
 	uint16_t rxLen;                        /*!< 累积缓冲有效长度 */
+
+	/* ---- 诊断与控制 ---- */
 	uint8_t lastError;                     /*!< 最近一次执行错误码（libOpenIMU_Error；经 GetLastError 查询） */
+	uint8_t pollErrActive;                 /*!< 上一次 Poll 是否处于错误状态（边沿标记，日志限频用） */
+	uint32_t pollErrCount;                 /*!< Poll 返回非 OK 错误码的累计次数（不回绕取上限） */
 }libOpenIMU_TypeDef;
 #pragma pack()
 
@@ -220,7 +259,7 @@ typedef struct
  * @param pInst        模块运行状态实例，不能为 NULL
  * @param uploadFormat 上传格式（字符串 CSV 或二进制 JustFloat）
  * @param IMU_rawType  上传内容组合位域（姿态 token 必须显式指定一个：quat_base/quat_additional/
- *                     euler_base/euler_additional；附加传感器按位或自由组合；IMU_RAW_ALL=全量）
+ *                     euler_base/euler_additional；附加传感器按位或自由组合；IMU_ALL=全量）
  * @param targetBaud   目标波特率（传具体值如 LIBOPENIMU_BAUD_3000000 时，探测后把模组配置为该波特率；传 LIBOPENIMU_BAUD_UNKNOWN 表示不更改，保持探测值）
  * @note 需在调用本函数前完成底层串口（UART6）初始化与 setBaudrate 回调配置。
  *       波特率探测不在本函数内阻塞执行：Init 后状态机首先进入
@@ -250,6 +289,24 @@ libOpenIMU_Error libOpenIMU_Poll( void );
  *         重新 Init 时错误码会被清零
  */
 libOpenIMU_Error libOpenIMU_GetLastError( void );
+
+/**
+ * @brief 获取 Poll 返回非 OK 错误码的累计次数（诊断用）
+ * @retval 累计次数（不回绕取 0xFFFFFFFF 上限）；实例未初始化时返回 0
+ */
+uint32_t libOpenIMU_GetPollErrCount( void );
+
+/**
+ * @brief 设置实时数据帧打印开关（1=开默认，0=关；仅运行期生效，不复位不持久）
+ * @note 只约束应用层是否调用 libOpenIMU_PrintFrameGroups() 等打印接口；
+ *       状态日志由 libOpenIMU_SetLogEnable()（AT+IMULOG）单独控制
+ */
+void libOpenIMU_SetDataPrintEnable( uint8_t enable );
+
+/**
+ * @brief 获取实时数据帧打印开关（1=开，0=关；实例未初始化时返回 0）
+ */
+uint8_t libOpenIMU_GetDataPrintEnable( void );
 
 /**
  * @brief 获取最新有效帧数据

@@ -115,7 +115,7 @@ void libOpenIMU_Portable_Init(libOpenIMU_UploadFormat uploadFormat,
 }
 ```
 
-- `raw_type` 的姿态 token 必须显式指定（无通用意图位）：调用方按 `algFilterType` 选 `IMU_RAW_QUAT_BASE`（XFPK_Base）或 `IMU_RAW_QUAT_ADDITIONAL`（其余）；库对无姿态/多姿态组合有安全回退（补/回退为 `quat_additional`）。
+- `raw_type` 的姿态 token 必须显式指定（无通用意图位）：调用方按 `algFilterType` 选 `IMU_QUAT_BASE`（XFPK_Base）或 `IMU_QUAT_ADDITIONAL`（其余）；库对无姿态/多姿态组合有安全回退（补/回退为 `quat_additional`）。
 - 运行期关闭（`isOpenIMUEnable=0`）在 `Poll()` 里检测：清 `ready` 标志并断电，重新开启需复位。
 - 稳态逐帧请求按 `deviceConfig.openIMUReadHz`（1..1000 Hz，异常兜底 100）节流，异常值兜底。
 
@@ -124,8 +124,8 @@ void libOpenIMU_Portable_Init(libOpenIMU_UploadFormat uploadFormat,
 ```c
 /* main() 中，user_deviceConfig_init() 之后调用一次（阻塞式：含断电/上电/探测） */
 libOpenIMU_Portable_Init(LIBOPENIMU_UPLOAD_FORMAT_STRING,
-                         (IMU_rawType)(IMU_RAW_QUAT_BASE | IMU_RAW_ACCEL_CALI |
-                                       IMU_RAW_GYRO_CALI),
+                         (IMU_rawType)(IMU_QUAT_BASE | IMU_ACCEL_CALI |
+                                       IMU_GYRO_CALI),
                          LIBOPENIMU_BAUD_3000000);
 
 /* 主循环中反复调用 */
@@ -142,8 +142,12 @@ libOpenIMU_Portable_Poll();
 libOpenIMU_Frame frame;
 if (libOpenIMU_Portable_GetFrame(&frame))
 {
-    /* frame.quat_wxyz[4] / accel_g[3] / gyro_dps[3] / mag_uT[3]（或 *_raw_*） */
-    /* frame.timestampMs 为收到该帧的 ms 时间戳 */
+    /* 帧字段与 IMU_rawType token 一一对应（字段名 = token 去 IMU_ 前缀）：
+     * frame.quat_base[4]/quat_additional[4]/euler_base[3]/euler_additional[3]/
+     * accel_raw[3]/accel_cali[3]/gyro_raw[3]/gyro_cali[3]/mag_raw[3]/mag_cali[3]，
+     * 仅初始化选中的 token 字段被填充，其余保持 0（姿态 token 互斥） */
+    /* frame.timestampMs 为收到该帧的 ms 时间戳；rtcHour/rtcMinute/rtcSecond/
+     * rtcMillisecond 为 RTC 时分秒毫秒（getTime 回调缺失或未就绪时全 0） */
 }
 ```
 
@@ -196,16 +200,16 @@ if (libOpenIMU_Portable_GetFrame(&frame))
 |------|------|------|
 | 使能开关 | `deviceConfig.isOpenIMUEnable` | 0=关闭：跳过整个初始化（含探测/格式读取），模组保持断电 |
 | 读取帧率 | `deviceConfig.openIMUReadHz` | 稳态 `AT+requestFrame` 节流（移植层 Poll） |
-| 滤波类型 | `deviceConfig.algFilterType` | 调用方据此选姿态 token：`XFPK_Base`→`IMU_RAW_QUAT_BASE`（六轴），其余→`IMU_RAW_QUAT_ADDITIONAL`（九轴） |
+| 滤波类型 | `deviceConfig.algFilterType` | 调用方据此选姿态 token：`XFPK_Base`→`IMU_QUAT_BASE`（六轴），其余→`IMU_QUAT_ADDITIONAL`（九轴） |
 | 上传格式 | `libOpenIMU_Init` 的 `uploadFormat` | `LIBOPENIMU_UPLOAD_FORMAT_STRING`（CSV）或 `HEX`（JustFloat） |
 | 上传内容 | `libOpenIMU_Init` 的 `IMU_rawType` 位域 | 见下方 ⚠️ |
 | 目标波特率 | `targetBaud` 参数 | 见 §3.5 |
 | 调试打印 | `LIBOPENIMU_DEBUG_PRINT`（libopenimu.c） | 置 1 打印原始 RX/响应行/超时状态 |
 
-> ⚠️ **上传内容组合必须与模组实际输出一致**。实测 BNO086 模组配置里可写 `mag_cali`，但数据流**不输出**磁力计 token（10 个浮点：quat 4 + accel 3 + gyro 3）。若按 `IMU_RAW_ALL`（期望 13 浮点）配置，`ParseFrame` 因数值不足整帧丢弃，表现为状态已进 `MEASUREMENT` 但永远取不到帧。本工程采用：
+> ⚠️ **上传内容组合必须与模组实际输出一致**。实测 BNO086 模组配置里可写 `mag_cali`，但数据流**不输出**磁力计 token（10 个浮点：quat 4 + accel 3 + gyro 3）。若按 `IMU_ALL`（期望 13 浮点）配置，`ParseFrame` 因数值不足整帧丢弃，表现为状态已进 `MEASUREMENT` 但永远取不到帧。本工程采用：
 >
 > ```c
-> IMU_RAW_QUAT_BASE | IMU_RAW_ACCEL_CALI | IMU_RAW_GYRO_CALI   /* 10 浮点 */
+> IMU_QUAT_BASE | IMU_ACCEL_CALI | IMU_GYRO_CALI   /* 10 浮点 */
 > ```
 >
 > 另需 `LIBOPENIMU_RX_BUF_SIZE >= LIBOPENIMU_LINE_BUF_SIZE`（已把 128→192）：行累积缓冲过小时长数据帧行首被丢弃，`\n` 到达后行被截断、解析失败。
