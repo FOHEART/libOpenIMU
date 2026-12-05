@@ -16,6 +16,8 @@
 
 /* Includes ------------------------------------------------------------------*/
 #include "libopenimu.h"
+#include "libopenimu_mem.h"     /* 安全内存/字符串辅助（禁用 libc 直接调用） */
+#include <stdlib.h>             /* malloc / free（初始化期临时缓冲） */
 
 /** @name AT commands (all end with \r\n) | AT指令（均以\r\n结尾）
  * @{
@@ -43,7 +45,7 @@
 /** @} */
 
 /* 上传格式（字符串/二进制）由 libOpenIMU_Init 参数传入，经 libOpenIMU_TypeDef.uploadFormat 运行时选择；
- * 上传内容命令/校验串与期望 float 个数由 IMU_rawType 在 libOpenIMU_BuildUploadFormat 运行时生成 */
+ * 上传内容期望 float 个数由 IMU_rawType 在 libOpenIMU_ResolveUploadFormat 运行时生成 */
 
 /** @name Timing / retry configuration | 时序与重试配置
  * @{
@@ -64,13 +66,34 @@
  */
 #define LIBOPENIMU_FRAME_TIMEOUT_MS (3)
 /**
+ * @brief Quiet window marking the end of a HEX response burst, in us | 判定HEX应答突发（数据包）结束的安静窗口（单位：µs）
+ * @details requestFrame is 1 request → 1 response frame; after the last byte
+ *          of the response the line stays idle. 500us is far above the byte
+ *          time even at 115200 baud (~87us), so intra-frame gaps never trigger
+ *          it, while still leaving enough of the 3ms window for a retry. |
+ *          requestFrame 严格 1 请求→1 应答帧；应答最后一字节后线路空闲。
+ *          500µs 远大于 115200 波特率下的字节时间（~87µs），不会误判帧内间隙，
+ *          同时在 3ms 应答窗口内仍留有足够重试时间
+ */
+#define LIBOPENIMU_FRAME_QUIET_US (500)
+/**
  * @brief Min interval between AT commands to the module during init, in ms | 初始化阶段向模组发送AT命令的最小间隔（单位：ms）
  * @details Gives the module reaction time and avoids immediate retry/back-to-back sends | 给模组反应时间，避免立即重试/连发
  */
 #define LIBOPENIMU_CMD_SEND_INTERVAL_MS (100)
 /**
+ * @brief Steady-state data watchdog timeout, in ms | 稳态数据看门狗超时（单位：ms）
+ * @details If no frame is parsed for this long in MEASUREMENT, the state machine
+ *          re-enters DETECT_BAUDRATE (device discovery: probe AT\r\n at each
+ *          supported baudrate, non-blocking) to recover from module power loss
+ *          or baudrate change. | 稳态 MEASUREMENT 下连续这么长时间未解析到帧，
+ *          状态机重新进入 DETECT_BAUDRATE（设备发现：逐波特率非阻塞发 AT\\r\\n
+ *          探测），用于从模组断电/波特率变更中恢复
+ */
+#define LIBOPENIMU_DATA_TIMEOUT_MS (1000)
+/**
  * @brief Max expected float count (all 10 tokens: quat4+accel/gyro/mag raw+cali 6*3=22), for the local parse buffer | 最大期望float个数（全10 token：quat4+accel/gyro/mag的raw+cali共6*3=22），局部解析缓冲用
- * @note The actual expected count is generated at runtime from the IMU_rawType bitmask in libOpenIMU_BuildUploadFormat and stored in frameFloatCount | 实际期望个数由IMU_rawType位掩码在libOpenIMU_BuildUploadFormat运行时生成并存入frameFloatCount
+ * @note The actual expected count is generated at runtime from the IMU_rawType bitmask in libOpenIMU_ResolveUploadFormat and stored in frameFloatCount | 实际期望个数由IMU_rawType位掩码在libOpenIMU_ResolveUploadFormat运行时生成并存入frameFloatCount
  */
 #define LIBOPENIMU_FRAME_FLOAT_CNT_MAX (22)
 /**
@@ -117,24 +140,89 @@ static libOpenIMU_TypeDef *sLibOpenIMU;
  */
 static const libOpenIMU_IO *sLibOpenIMU_IO;
 
+/**
+ * @brief Runtime log print switch (1=on default, 0=off) | 运行日志打印开关（默认开）
+ * @details Gates library status logs (baud probe, state machine progress, retries,
+ *          format fallbacks...). Frame data printing (libOpenIMU_PrintFrameGroups)
+ *          is NOT gated here; applications control it by whether they call it. | 仅控制状态日志（波特率探测、状态机进度、重试、格式回退等）；数据帧打印不在此开关内，由应用层决定是否调用打印接口
+ */
+static uint8_t sLibOpenIMU_LogEnable = 1U;
+
+/** @brief Log-gated print macro with tick timestamp | 带毫秒时间戳的日志开关打印宏
+ *  @details Output format: "[OpenIMU][t=<ms>] <message>"; the timestamp comes
+ *           from libOpenIMU_IO.getTickMs (guarded against pre-Init calls). |
+ *           输出格式 "[OpenIMU][t=<ms>] <message>"，时间取自 getTickMs（含
+ *           Init 前指针判空保护），由 AT+IMULOG 开关门控
+ */
+#define LIBOPENIMU_LOG(...)                                                   \
+    do                                                                        \
+    {                                                                         \
+        if (sLibOpenIMU_LogEnable != 0U)                                      \
+        {                                                                     \
+            printf("[OpenIMU][t=%ums] ",                                      \
+                   (unsigned int)((sLibOpenIMU_IO != NULL)                    \
+                                      ? sLibOpenIMU_IO->getTickMs()           \
+                                      : 0U));                                 \
+            printf(__VA_ARGS__);                                              \
+        }                                                                     \
+    } while (0)
+
+void libOpenIMU_SetLogEnable( uint8_t enable )
+{
+    sLibOpenIMU_LogEnable = ( enable != 0U ) ? 1U : 0U;
+}
+
+uint8_t libOpenIMU_GetLogEnable( void )
+{
+    return sLibOpenIMU_LogEnable;
+}
+
+/**
+ * @brief Record the last execution error code | 记录最近一次执行的错误码
+ * @param err Error code to record | 待记录的错误码
+ * @return void
+ * @note Stored in the module instance (cleared on re-Init and on entering
+ *       MEASUREMENT); retrievable via libOpenIMU_GetLastError() | 存入模块实例
+ *       （重新 Init 或进入稳态 MEASUREMENT 时清零），可经 libOpenIMU_GetLastError() 查询
+ */
+static void libOpenIMU_SetLastError(libOpenIMU_Error err)
+{
+    if (sLibOpenIMU != NULL)
+    {
+        sLibOpenIMU->lastError = (uint8_t)err;
+    }
+}
+
+libOpenIMU_Error libOpenIMU_GetLastError( void )
+{
+    return (sLibOpenIMU != NULL)
+               ? (libOpenIMU_Error)sLibOpenIMU->lastError
+               : LIBOPENIMU_OK; /* 未初始化：尚无执行错误可查 */
+}
+
 /* 私有函数声明 */
 static void libOpenIMU_SetState(libOpenIMU_State state);
 static void libOpenIMU_Retry(void);
 static void libOpenIMU_DrainRx(void);
+static void libOpenIMU_SetLastError(libOpenIMU_Error err);
 static void libOpenIMU_SendCmd(const char *cmd);
 static void libOpenIMU_RxAccumulateBytes(void);
 static bool libOpenIMU_RxReadLine(char *outLine, uint16_t outMax);
-static const char *libOpenIMU_CmdForState(libOpenIMU_State state);
-static void libOpenIMU_InitStep(void);
+static const char *libOpenIMU_CmdForState(libOpenIMU_State state,
+                                          char *cmdBuf, size_t bufSize);
+static libOpenIMU_Error libOpenIMU_InitStep(void);
 static void libOpenIMU_InitStepSetBaudrate(void);
-static void libOpenIMU_BuildUploadFormat(IMU_rawType rawType, libOpenIMU_UploadFormat fmt);
+static void libOpenIMU_InitStepDetectBaudrate(void);
+static void libOpenIMU_ResolveUploadFormat(IMU_rawType rawType);
+static void libOpenIMU_BuildUploadFormatCmd(char *cmdBuf, size_t bufSize);
+static void libOpenIMU_BuildUploadFormatExpected(char *expectedBuf, size_t bufSize);
 static void libOpenIMU_RequestFrame(void);
-static uint32_t libOpenIMU_TmrElapsedUs(uint32_t startUs);
+static uint64_t libOpenIMU_TmrElapsedUs(uint64_t startUs);
 /* 字符串与二进制解析函数均编译，运行时按 sLibOpenIMU->uploadFormat 选择 */
 static bool libOpenIMU_TryParseFrame(void);
 static bool libOpenIMU_ParseFrame(const char *line);
 static float libOpenIMU_BytesToFloatLE(const uint8_t *p);
-static void libOpenIMU_ParseHexFrameData(const uint8_t *data);
+static void libOpenIMU_ParseHexFrameData(libOpenIMU_Frame *pFrame, const uint8_t *data);
 static bool libOpenIMU_TryParseHexFrame(void);
 
 /**
@@ -161,6 +249,21 @@ static void libOpenIMU_SetState(libOpenIMU_State state)
     sLibOpenIMU->rxLen = 0;
     sLibOpenIMU->baudStep = 0;
     sLibOpenIMU->stateStartMs = sLibOpenIMU_IO->getTickMs();
+    if (state == LIBOPENIMU_STATE_MEASUREMENT)
+    {
+        /* 进入稳态：此前初始化期间的错误码视为已恢复，清零；
+         * 数据看门狗从进入稳态时刻起算 */
+        sLibOpenIMU->lastError = (uint8_t)LIBOPENIMU_OK;
+        sLibOpenIMU->lastFrameTickMs = sLibOpenIMU->stateStartMs;
+    }
+    if (state == LIBOPENIMU_STATE_DETECT_BAUDRATE)
+    {
+        /* 设备发现：优先从上一次已知的波特率开始探测
+         * （模组波特率断电保持，恢复时大概率与断电前一致，可立即命中） */
+        sLibOpenIMU->baudStep = (sLibOpenIMU->baud != LIBOPENIMU_BAUD_UNKNOWN)
+                                    ? (uint8_t)sLibOpenIMU->baud
+                                    : 0U;
+    }
 }
 
 /**
@@ -174,7 +277,7 @@ static void libOpenIMU_Retry(void)
     sLibOpenIMU->retryCount++;
     if (sLibOpenIMU->retryCount >= LIBOPENIMU_MAX_RETRY)
     {
-        printf("[OpenIMU] init retry exceeded, re-init.\r\n");
+        LIBOPENIMU_LOG("init retry exceeded, re-init.\r\n");
         libOpenIMU_DrainRx();
         libOpenIMU_SetState(LIBOPENIMU_STATE_INIT);
     }
@@ -212,7 +315,7 @@ static void libOpenIMU_DrainRx(void)
  */
 static void libOpenIMU_SendCmd(const char *cmd)
 {
-    sLibOpenIMU_IO->write((const uint8_t *)cmd, strlen(cmd));
+    sLibOpenIMU_IO->write((const uint8_t *)cmd, libOpenIMU_strlen(cmd));
 }
 
 /**
@@ -280,7 +383,7 @@ static void libOpenIMU_RxAccumulateBytes(void)
             else
             {
                 /* 累积缓冲满：丢弃最早一个字节，腾出空间 */
-                memmove(sLibOpenIMU->rxBuf, sLibOpenIMU->rxBuf + 1, LIBOPENIMU_RX_BUF_SIZE - 1);
+                libOpenIMU_memmove(sLibOpenIMU->rxBuf, sLibOpenIMU->rxBuf + 1, LIBOPENIMU_RX_BUF_SIZE - 1);
                 sLibOpenIMU->rxBuf[LIBOPENIMU_RX_BUF_SIZE - 1] = tmp[i];
             }
         }
@@ -317,7 +420,7 @@ static bool libOpenIMU_RxReadLine(char *outLine, uint16_t outMax)
         }
         if (len < outMax)
         {
-            memcpy(outLine, sLibOpenIMU->rxBuf, len);
+            libOpenIMU_memcpy(outLine, sLibOpenIMU->rxBuf, len);
             outLine[len] = 0;
         }
         else
@@ -326,7 +429,7 @@ static bool libOpenIMU_RxReadLine(char *outLine, uint16_t outMax)
         }
         /* 移除已消费的一行（含 \n） */
         sLibOpenIMU->rxLen -= (lineEnd + 1);
-        memmove(sLibOpenIMU->rxBuf, sLibOpenIMU->rxBuf + lineEnd + 1, sLibOpenIMU->rxLen);
+        libOpenIMU_memmove(sLibOpenIMU->rxBuf, sLibOpenIMU->rxBuf + lineEnd + 1, sLibOpenIMU->rxLen);
         return true;
     }
     return false;
@@ -338,7 +441,8 @@ static bool libOpenIMU_RxReadLine(char *outLine, uint16_t outMax)
  * @return Command string, or NULL for states with no command | 指令字符串；无指令的状态返回NULL
  * @note SET_UPLOADFORMAT command depends on the runtime-configured uploadFormat/IMU_rawType | SET_UPLOADFORMAT指令取决于运行时配置的uploadFormat/IMU_rawType
  */
-static const char *libOpenIMU_CmdForState(libOpenIMU_State state)
+static const char *libOpenIMU_CmdForState(libOpenIMU_State state,
+                                          char *cmdBuf, size_t bufSize)
 {
     switch (state)
     {
@@ -347,9 +451,14 @@ static const char *libOpenIMU_CmdForState(libOpenIMU_State state)
     case LIBOPENIMU_STATE_SET_LED_OFF:
         return LIBOPENIMU_CMD_SET_LED_OFF;
     case LIBOPENIMU_STATE_SET_UPLOADFORMAT:
-        return (sLibOpenIMU->uploadFormat == LIBOPENIMU_UPLOAD_FORMAT_STRING)
-                   ? sLibOpenIMU->uploadFormatCmdStr
-                   : sLibOpenIMU->uploadFormatCmdHex;
+        /* 按需生成 AT+UPLOADFORMAT 命令（仅在初始化阶段使用，不再常驻结构体） */
+        if ((cmdBuf == NULL) || (bufSize == 0U))
+        {
+            return NULL;
+        }
+        libOpenIMU_memset(cmdBuf, 0, bufSize);
+        libOpenIMU_BuildUploadFormatCmd(cmdBuf, bufSize);
+        return cmdBuf;
     case LIBOPENIMU_STATE_VERIFY_UPLOADFORMAT:
         return LIBOPENIMU_CMD_QUERY_UPLOADFORMAT;
     case LIBOPENIMU_STATE_SET_REQUEST_MEASUREMENT:
@@ -362,69 +471,107 @@ static const char *libOpenIMU_CmdForState(libOpenIMU_State state)
 /**
  * @brief Single-step advance of the init state machine | 初始化状态机单步推进
  * @details Sends the state command, then waits for the response with timeout/retry | 发送状态命令，然后等待响应（超时重试）
- * @return void
+ * @return LIBOPENIMU_OK 本轮处理正常；LIBOPENIMU_ERR_NO_MEMORY 堆内存不足，
+ *         本轮被跳过（命令保持 pending，下一轮 Poll 自动重试）
  * @note Command sending is throttled by LIBOPENIMU_CMD_SEND_INTERVAL_MS | 命令发送受LIBOPENIMU_CMD_SEND_INTERVAL_MS间隔节流
  */
-static void libOpenIMU_InitStep(void)
+static libOpenIMU_Error libOpenIMU_InitStep(void)
 {
     const char *cmd;
-    char line[LIBOPENIMU_LINE_BUF_SIZE];
+    libOpenIMU_Error ret = LIBOPENIMU_OK;
+    /* 行缓冲/校验串仅在初始化阶段使用，改为堆上动态开辟，用完即释放，
+     * 避免占用栈峰值内存；分配失败则上报错误码并由下一轮 Poll 重试。 */
+    char *line = (char *)malloc(LIBOPENIMU_LINE_BUF_SIZE);
+    char *expectedBuf = NULL;
+
+    if (line == NULL)
+    {
+        libOpenIMU_SetLastError(LIBOPENIMU_ERR_NO_MEMORY);
+        return LIBOPENIMU_ERR_NO_MEMORY; /* 堆内存不足：本轮跳过 */
+    }
+    /* 缓冲使用前清空（含校验串），避免残留数据干扰比较 */
+    libOpenIMU_memset(line, 0, LIBOPENIMU_LINE_BUF_SIZE);
+
+    /* 校验状态需要期望串：按需生成（仅初始化阶段使用） */
+    if (sLibOpenIMU->state == LIBOPENIMU_STATE_VERIFY_UPLOADFORMAT)
+    {
+        expectedBuf = (char *)malloc(LIBOPENIMU_UPLOADFORMAT_BUF_SIZE);
+        if (expectedBuf != NULL)
+        {
+            libOpenIMU_memset(expectedBuf, 0, LIBOPENIMU_UPLOADFORMAT_BUF_SIZE);
+            libOpenIMU_BuildUploadFormatExpected(expectedBuf, LIBOPENIMU_UPLOADFORMAT_BUF_SIZE);
+        }
+        else
+        {
+            /* 校验串分配失败：本轮无法比对，上报错误码并保持命令 pending，
+             * 等待超时重试后再分配 */
+            libOpenIMU_SetLastError(LIBOPENIMU_ERR_NO_MEMORY);
+            ret = LIBOPENIMU_ERR_NO_MEMORY;
+            goto done;
+        }
+    }
 
     /* 首次进入该状态：发送命令（受发送间隔节流，给模组反应时间） */
     if (!sLibOpenIMU->cmdPending)
     {
+        char cmdBuf[LIBOPENIMU_UPLOADFORMAT_BUF_SIZE];
+
+        libOpenIMU_memset(cmdBuf, 0, sizeof(cmdBuf));
         if (sLibOpenIMU_IO->getTickMs() - sLibOpenIMU->lastCmdSendMs < LIBOPENIMU_CMD_SEND_INTERVAL_MS)
         {
-            return; /* 未到发送间隔：等待下一轮再发 */
+            goto done; /* 未到发送间隔：等待下一轮再发 */
         }
-        cmd = libOpenIMU_CmdForState(sLibOpenIMU->state);
+        cmd = libOpenIMU_CmdForState(sLibOpenIMU->state, cmdBuf, sizeof(cmdBuf));
         if (cmd == NULL)
         {
             libOpenIMU_SetState(LIBOPENIMU_STATE_INIT);
-            return;
+            goto done;
         }
         libOpenIMU_SendCmd(cmd);
         sLibOpenIMU->lastCmdSendMs = sLibOpenIMU_IO->getTickMs();
         sLibOpenIMU->cmdPending = true;
         sLibOpenIMU->stateStartMs = sLibOpenIMU_IO->getTickMs();
 #if (LIBOPENIMU_DEBUG_PRINT == 1)
-        printf("[OpenIMU] send: %s", cmd);
+        LIBOPENIMU_LOG("send: %s", cmd);
 #endif
     }
 
     /* 轮询读取响应 */
-    while (libOpenIMU_RxReadLine(line, sizeof(line)))
+    while (libOpenIMU_RxReadLine(line, LIBOPENIMU_LINE_BUF_SIZE))
     {
 #if (LIBOPENIMU_DEBUG_PRINT == 1)
-        printf("[OpenIMU] line='%s'\r\n", line);
+        LIBOPENIMU_LOG("line='%s'\r\n", line);
 #endif
-        if (strcmp(line, "ERROR") == 0)
+        if (libOpenIMU_strcmp(line, "ERROR") == 0)
         {
-            printf("[OpenIMU] cmd ERROR, retry.\r\n");
+            LIBOPENIMU_LOG("cmd ERROR, retry.\r\n");
             libOpenIMU_Retry();
-            return;
+            goto done;
         }
 
         if (sLibOpenIMU->state == LIBOPENIMU_STATE_VERIFY_UPLOADFORMAT)
         {
-            /* 校验：需先看到期望的 +UploadFormat 行（按 IMU_rawType 动态生成的校验串），再看到 OK */
-            if (strncmp(line, "+UploadFormat:", strlen("+UploadFormat:")) == 0 && strstr(line, sLibOpenIMU->expectedUploadFormat) != NULL)
+            /* 校验：需先看到期望的 +UploadFormat 行（按 IMU_rawType 动态生成的校验串），再看到 OK；
+             * 校验串分配失败时跳过该行比对，等待 OK 超时后重试 */
+            if ((expectedBuf != NULL) &&
+                libOpenIMU_strncmp(line, "+UploadFormat:", libOpenIMU_strlen("+UploadFormat:")) == 0 &&
+                libOpenIMU_strstr(line, expectedBuf) != NULL)
             {
                 sLibOpenIMU->formatSeen = true;
-                printf("[OpenIMU] upload format verified: %s\r\n", line);
+                LIBOPENIMU_LOG("upload format verified: %s\r\n", line);
             }
-            if (strcmp(line, "OK") == 0 && sLibOpenIMU->formatSeen)
+            if (libOpenIMU_strcmp(line, "OK") == 0 && sLibOpenIMU->formatSeen)
             {
                 libOpenIMU_SetState(LIBOPENIMU_STATE_SET_REQUEST_MEASUREMENT);
-                return;
+                goto done;
             }
         }
         else
         {
-            if (strcmp(line, "OK") == 0)
+            if (libOpenIMU_strcmp(line, "OK") == 0)
             {
                 libOpenIMU_SetState((libOpenIMU_State)(sLibOpenIMU->state + 1));
-                return;
+                goto done;
             }
         }
     }
@@ -433,14 +580,22 @@ static void libOpenIMU_InitStep(void)
     if (sLibOpenIMU_IO->getTickMs() - sLibOpenIMU->stateStartMs >= LIBOPENIMU_RESP_TIMEOUT_MS)
     {
 #if (LIBOPENIMU_DEBUG_PRINT == 1)
-        printf("[OpenIMU] timeout: rxBuf='%.*s' rxLen=%u rxAvail=%lu\r\n",
+        LIBOPENIMU_LOG("timeout: rxBuf='%.*s' rxLen=%u rxAvail=%lu\r\n",
                (int)sLibOpenIMU->rxLen, (const char *)sLibOpenIMU->rxBuf,
                (unsigned int)sLibOpenIMU->rxLen,
                (unsigned long)sLibOpenIMU_IO->rxAvailable());
 #endif
-        printf("[OpenIMU] cmd timeout, retry.\r\n");
+        LIBOPENIMU_LOG("cmd timeout, retry.\r\n");
         libOpenIMU_Retry();
     }
+
+done:
+    if (expectedBuf != NULL)
+    {
+        free(expectedBuf);
+    }
+    free(line);
+    return ret;
 }
 
 /**
@@ -454,6 +609,9 @@ static void libOpenIMU_InitStepSetBaudrate(void)
 {
     char line[LIBOPENIMU_LINE_BUF_SIZE];
 
+    /* 缓冲使用前清空，避免残留数据干扰比较 */
+    libOpenIMU_memset(line, 0, sizeof(line));
+
     /* 首次进入该状态：跳过判定 */
     if (!sLibOpenIMU->cmdPending && sLibOpenIMU->baudStep == 0)
     {
@@ -465,13 +623,13 @@ static void libOpenIMU_InitStepSetBaudrate(void)
         }
         if (sLibOpenIMU->targetBaud == sLibOpenIMU->baud)
         {
-            printf("[OpenIMU] target baud == detected baud, skip.\r\n");
+            LIBOPENIMU_LOG("target baud == detected baud, skip.\r\n");
             libOpenIMU_SetState(LIBOPENIMU_STATE_SET_LED_OFF);
             return;
         }
         if (sLibOpenIMU_IO->setBaudrate == NULL)
         {
-            printf("[OpenIMU] setBaudrate not provided, skip baud change.\r\n");
+            LIBOPENIMU_LOG("setBaudrate not provided, skip baud change.\r\n");
             libOpenIMU_SetState(LIBOPENIMU_STATE_SET_LED_OFF);
             return;
         }
@@ -494,14 +652,14 @@ static void libOpenIMU_InitStepSetBaudrate(void)
         else
         {
             /* 子步 0 / 2：当前波特率与目标波特率下的 AT 在线确认 */
-            strcpy(cmd, LIBOPENIMU_CMD_AT);
+            libOpenIMU_strcpy(cmd, LIBOPENIMU_CMD_AT);
         }
         libOpenIMU_SendCmd(cmd);
         sLibOpenIMU->lastCmdSendMs = sLibOpenIMU_IO->getTickMs();
         sLibOpenIMU->cmdPending = true;
         sLibOpenIMU->stateStartMs = sLibOpenIMU_IO->getTickMs();
 #if (LIBOPENIMU_DEBUG_PRINT == 1)
-        printf("[OpenIMU] send len: %zu, cmd: %s", strlen(cmd), cmd);
+        LIBOPENIMU_LOG("send len: %zu, cmd: %s", libOpenIMU_strlen(cmd), cmd);
 #endif
     }
 
@@ -509,15 +667,15 @@ static void libOpenIMU_InitStepSetBaudrate(void)
     while (libOpenIMU_RxReadLine(line, sizeof(line)))
     {
 #if (LIBOPENIMU_DEBUG_PRINT == 1)
-        printf("[OpenIMU] line='%s'\r\n", line);
+        LIBOPENIMU_LOG("line='%s'\r\n", line);
 #endif
-        if (strcmp(line, "ERROR") == 0)
+        if (libOpenIMU_strcmp(line, "ERROR") == 0)
         {
-            printf("[OpenIMU] baud cmd ERROR, retry.\r\n");
+            LIBOPENIMU_LOG("baud cmd ERROR, retry.\r\n");
             libOpenIMU_Retry();
             return;
         }
-        if (strcmp(line, "OK") == 0)
+        if (libOpenIMU_strcmp(line, "OK") == 0)
         {
             if (sLibOpenIMU->baudStep == 0)
             {
@@ -531,7 +689,7 @@ static void libOpenIMU_InitStepSetBaudrate(void)
             {
                 /* 模组已切换波特率 → 主机串口同步切换 → 进入验证子步 */
                 sLibOpenIMU_IO->setBaudrate(libOpenIMU_BaudValue[sLibOpenIMU->targetBaud]);
-                printf("[OpenIMU] host baud switched to %lu\r\n",
+                LIBOPENIMU_LOG("host baud switched to %lu\r\n",
                        (unsigned long)libOpenIMU_BaudValue[sLibOpenIMU->targetBaud]);
                 sLibOpenIMU->baudStep = 2;
                 sLibOpenIMU->cmdPending = false;
@@ -540,7 +698,7 @@ static void libOpenIMU_InitStepSetBaudrate(void)
             }
             /* baudStep == 2：目标波特率验证通过 → 更新 baud 并进入下一状态 */
             sLibOpenIMU->baud = sLibOpenIMU->targetBaud;
-            printf("[OpenIMU] baud change verified: %lu\r\n",
+            LIBOPENIMU_LOG("baud change verified: %lu\r\n",
                    (unsigned long)libOpenIMU_BaudValue[sLibOpenIMU->targetBaud]);
             libOpenIMU_SetState(LIBOPENIMU_STATE_SET_LED_OFF);
             return;
@@ -551,7 +709,7 @@ static void libOpenIMU_InitStepSetBaudrate(void)
     /* 超时重试 */
     if (sLibOpenIMU_IO->getTickMs() - sLibOpenIMU->stateStartMs >= LIBOPENIMU_RESP_TIMEOUT_MS)
     {
-        printf("[OpenIMU] baud cmd timeout, retry.\r\n");
+        LIBOPENIMU_LOG("baud cmd timeout, retry.\r\n");
         libOpenIMU_Retry();
     }
 }
@@ -583,28 +741,23 @@ static const IMU_TokenMap_TypeDef IMU_TokenTable[] =
 #define IMU_TOKEN_TABLE_SIZE ( sizeof( IMU_TokenTable ) / sizeof( IMU_TokenTable[0] ) )
 
 /**
- * @brief Dynamically build the upload-format command, expected string and frame length | 按IMU_rawType位掩码动态生成上传格式命令、校验串与期望帧长
+ * @brief Normalize the IMU_rawType bitmask and store frame length only | 归一化IMU_rawType位掩码并存储期望帧长
  * @param rawType Selected token bitmask | 选中的 token 位掩码
- * @param fmt Upload format (string or hex) | 上传格式（字符串或十六进制）
  * @return void
- * @note Table-driven token list in fixed order attitude→accel_raw→accel_cali→gyro_raw→gyro_cali→mag_raw→mag_cali,
- *       matching the module output order (ATCMD §6.1). Illegal masks are safely resolved:
- *       empty→IMU_RAW_ALL, multiple attitude→quat_additional, no attitude→prepend quat_additional.
- *       姿态 token 必须显式指定（无通用意图位）。 | 表驱动按固定顺序生成token列表；非法位掩码安全回退（空→全选、多姿态→quat_additional、无姿态→补quat_additional）
+ * @note Illegal masks are safely resolved: empty→IMU_RAW_ALL, multiple attitude→quat_additional,
+ *       no attitude→prepend quat_additional. AT commands / expected strings are NOT stored here;
+ *       they are generated on demand during the init state machine (stack buffers), so no
+ *       configuration-only RAM stays resident in libOpenIMU_TypeDef. | 非法位掩码安全回退（空→全选、多姿态→quat_additional、无姿态→补quat_additional）；AT命令与校验串不在此存储，由初始化状态机按需生成到栈缓冲，配置期临时数据不再常驻内存
  */
-static void libOpenIMU_BuildUploadFormat(IMU_rawType rawType, libOpenIMU_UploadFormat fmt)
+static void libOpenIMU_ResolveUploadFormat(IMU_rawType rawType)
 {
-    char list[LIBOPENIMU_UPLOADFORMAT_BUF_SIZE];
-    char *p = list;
-    size_t rem = sizeof(list);
     uint8_t floatCount = 0;
     uint8_t attitudeCount = 0;
-    const char *fmtName;
 
     /* 空组合安全策略：未选中任何数据组时回退全选（保持既有全量行为） */
     if (rawType == 0)
     {
-        printf("[OpenIMU] IMU_rawType=0, fallback to IMU_RAW_ALL.\r\n");
+        LIBOPENIMU_LOG("IMU_rawType=0, fallback to IMU_RAW_ALL.\r\n");
         rawType = IMU_RAW_ALL;
     }
 
@@ -617,60 +770,102 @@ static void libOpenIMU_BuildUploadFormat(IMU_rawType rawType, libOpenIMU_UploadF
     if (attitudeCount > 1)
     {
         /* 多个姿态 token：模组只允许一个，回退为 quat_additional */
-        printf("[OpenIMU] multiple attitude tokens, fallback to quat_additional.\r\n");
+        LIBOPENIMU_LOG("multiple attitude tokens, fallback to quat_additional.\r\n");
         rawType &= ~IMU_RAW_ATTITUDE_MASK;
         rawType |= IMU_RAW_QUAT_ADDITIONAL;
     }
     else if (attitudeCount == 0)
     {
         /* 有附加传感器但无姿态位：模组要求必须含姿态 token，否则其它数据无法读取，补 quat_additional */
-        printf("[OpenIMU] no attitude token, prepend quat_additional.\r\n");
+        LIBOPENIMU_LOG("no attitude token, prepend quat_additional.\r\n");
         rawType |= IMU_RAW_QUAT_ADDITIONAL;
     }
     sLibOpenIMU->IMU_rawType = rawType;
 
-    /* 表驱动按固定顺序生成 token 列表（逗号分隔），与模组输出顺序一致 */
+    /* 期望 float 个数与二进制帧字节数（按归一化后的位掩码计算） */
     for (size_t i = 0; i < IMU_TOKEN_TABLE_SIZE; i++)
     {
         if (rawType & IMU_TokenTable[i].bit)
         {
-            int n = snprintf(p, rem, "%s%s", (p == list) ? "" : ",", IMU_TokenTable[i].token);
-            p += n;
-            rem -= (size_t)n;
             floatCount += IMU_TokenTable[i].floats;
         }
     }
-
-    /* 生成字符串/二进制两条 AT 命令与校验期望串 */
-    fmtName = (fmt == LIBOPENIMU_UPLOAD_FORMAT_STRING) ? "string" : "hex";
-    snprintf(sLibOpenIMU->uploadFormatCmdStr, sizeof(sLibOpenIMU->uploadFormatCmdStr),
-             "AT+UPLOADFORMAT=string,%s\r\n", list);
-    snprintf(sLibOpenIMU->uploadFormatCmdHex, sizeof(sLibOpenIMU->uploadFormatCmdHex),
-             "AT+UPLOADFORMAT=hex,%s\r\n", list);
-    snprintf(sLibOpenIMU->expectedUploadFormat, sizeof(sLibOpenIMU->expectedUploadFormat),
-             "%s,%s", fmtName, list);
-
-    /* 期望 float 个数与二进制帧字节数 */
     sLibOpenIMU->frameFloatCount = floatCount;
     sLibOpenIMU->hexFrameBytes = (uint16_t)((uint32_t)floatCount * (uint32_t)sizeof(float));
 }
 
 /**
- * @brief Microsecond-counter elapsed since startUs, wrap-safe | 微秒计数器自startUs起经过的us（含回绕）
- * @details Uses the free-running us counter from libOpenIMU_IO.getUs | 使用libOpenIMU_IO.getUs获取的自由运行微秒计数器
- * @param startUs Start timestamp in us | 起始时间戳（微秒）
- * @return Elapsed microseconds, accounting for wraparound | 经过的微秒数（已处理回绕）
+ * @brief Build the comma-separated token list of the configured IMU_rawType | 按配置的IMU_rawType生成逗号分隔token列表
+ * @param pList Output buffer (NUL-terminated) | 输出缓冲区（NUL 结尾）
+ * @param size  Output buffer size | 输出缓冲区大小
+ * @return Selected float count | 选中组的 float 总数
  */
-static uint32_t libOpenIMU_TmrElapsedUs(uint32_t startUs)
+static uint8_t libOpenIMU_BuildTokenList(char *pList, size_t size)
 {
-    uint32_t nowUs = sLibOpenIMU_IO->getUs();
-    uint32_t period = sLibOpenIMU_IO->fullCycleUs;
+    char *p = pList;
+    size_t rem = size;
+    uint8_t floatCount = 0;
 
-    if (nowUs >= startUs)
+    for (size_t i = 0; i < IMU_TOKEN_TABLE_SIZE; i++)
     {
-        return nowUs - startUs;
+        if (sLibOpenIMU->IMU_rawType & IMU_TokenTable[i].bit)
+        {
+            int n = snprintf(p, rem, "%s%s", (p == pList) ? "" : ",", IMU_TokenTable[i].token);
+            p += n;
+            rem -= (size_t)n;
+            floatCount += IMU_TokenTable[i].floats;
+        }
     }
-    return (nowUs + period) - startUs;
+    return floatCount;
+}
+
+/**
+ * @brief Generate "AT+UPLOADFORMAT=<fmt>,<list>\r\n" on demand | 按需生成上传格式AT命令
+ * @param cmdBuf  Output buffer | 输出缓冲区
+ * @param bufSize Output buffer size | 输出缓冲区大小
+ * @return void
+ * @note Called by libOpenIMU_CmdForState in SET_UPLOADFORMAT state (init phase only) | 由 libOpenIMU_CmdForState 在 SET_UPLOADFORMAT 状态（仅初始化阶段）调用
+ */
+static void libOpenIMU_BuildUploadFormatCmd(char *cmdBuf, size_t bufSize)
+{
+    char list[LIBOPENIMU_UPLOADFORMAT_BUF_SIZE];
+    const char *fmtName = (sLibOpenIMU->uploadFormat == LIBOPENIMU_UPLOAD_FORMAT_STRING) ? "string" : "hex";
+
+    libOpenIMU_memset(list, 0, sizeof(list));
+    (void)libOpenIMU_BuildTokenList(list, sizeof(list));
+    snprintf(cmdBuf, bufSize, "AT+UPLOADFORMAT=%s,%s\r\n", fmtName, list);
+}
+
+/**
+ * @brief Generate the expected "<fmt>,<list>" verification string on demand | 按需生成期望校验串
+ * @param expectedBuf Output buffer | 输出缓冲区
+ * @param bufSize     Output buffer size | 输出缓冲区大小
+ * @return void
+ * @note Called by libOpenIMU_InitStep in VERIFY_UPLOADFORMAT state (init phase only) | 由 libOpenIMU_InitStep 在 VERIFY_UPLOADFORMAT 状态（仅初始化阶段）调用
+ */
+static void libOpenIMU_BuildUploadFormatExpected(char *expectedBuf, size_t bufSize)
+{
+    char list[LIBOPENIMU_UPLOADFORMAT_BUF_SIZE];
+    const char *fmtName = (sLibOpenIMU->uploadFormat == LIBOPENIMU_UPLOAD_FORMAT_STRING) ? "string" : "hex";
+
+    libOpenIMU_memset(list, 0, sizeof(list));
+    (void)libOpenIMU_BuildTokenList(list, sizeof(list));
+    snprintf(expectedBuf, bufSize, "%s,%s", fmtName, list);
+}
+
+/**
+ * @brief Microseconds elapsed since startUs | 自startUs起经过的微秒数
+ * @details getUs returns a monotonic 64-bit count (µs since boot), so elapsed
+ *          time is a plain subtraction; no wraparound handling is needed
+ *          (uint64 wraps after ~584,000 years). | getUs 返回 64 位单调递增
+ *          微秒计数（自开机起累计），经过时间即直接相减，无需回绕处理
+ *          （uint64 回绕周期约 58.4 万年）
+ * @param startUs Start timestamp in us | 起始时间戳（微秒）
+ * @return Elapsed microseconds | 经过的微秒数
+ */
+static uint64_t libOpenIMU_TmrElapsedUs(uint64_t startUs)
+{
+    return sLibOpenIMU_IO->getUs() - startUs;
 }
 
 /* === 字符串（STRING）格式解析 === */
@@ -689,56 +884,56 @@ static void libOpenIMU_DispatchCopy(const float *values, int *idx, float *dst, u
 /**
  * @brief Dispatch parsed float values into libOpenIMU_Frame by the fixed token order | 按固定token顺序把解析值分发到libOpenIMU_Frame各字段
  * @details Order matches the module output order (attitude → accel_raw → accel_cali → gyro_raw → gyro_cali → mag_raw → mag_cali).
- *          Only the tokens selected in IMU_rawType are filled; unselected groups stay 0 (memset at init) | 顺序与模组输出一致；仅填充IMU_rawType选中的token，未选中组保持0
+ *          Only the tokens selected in IMU_rawType are filled; unselected groups stay 0 (zeroed at init) | 顺序与模组输出一致；仅填充IMU_rawType选中的token，未选中组保持0
  * @param values Parsed float array | 解析后的float数组
  * @param idx Pointer to the read offset (advanced) | 读取偏移（自动推进）
  * @return void
  */
-static void libOpenIMU_DispatchTokens(const float *values, int *idx)
+static void libOpenIMU_DispatchTokens(const float *values, int *idx, libOpenIMU_Frame *pFrame)
 {
     IMU_rawType rt = sLibOpenIMU->IMU_rawType;
 
     /* 姿态 token（互斥，已由 BuildUploadFormat 校验） */
     if (rt & IMU_RAW_QUAT_BASE)
     {
-        libOpenIMU_DispatchCopy(values, idx, sLibOpenIMU->frame.quat_wxyz, 4);
+        libOpenIMU_DispatchCopy(values, idx, pFrame->quat_wxyz, 4);
     }
     if (rt & IMU_RAW_QUAT_ADDITIONAL)
     {
-        libOpenIMU_DispatchCopy(values, idx, sLibOpenIMU->frame.quat_wxyz, 4);
+        libOpenIMU_DispatchCopy(values, idx, pFrame->quat_wxyz, 4);
     }
     if (rt & IMU_RAW_EULER_BASE)
     {
-        libOpenIMU_DispatchCopy(values, idx, sLibOpenIMU->frame.euler_deg, 3);
+        libOpenIMU_DispatchCopy(values, idx, pFrame->euler_deg, 3);
     }
     if (rt & IMU_RAW_EULER_ADDITIONAL)
     {
-        libOpenIMU_DispatchCopy(values, idx, sLibOpenIMU->frame.euler_deg, 3);
+        libOpenIMU_DispatchCopy(values, idx, pFrame->euler_deg, 3);
     }
     /* 附加传感器：raw 与 cali */
     if (rt & IMU_RAW_ACCEL_RAW)
     {
-        libOpenIMU_DispatchCopy(values, idx, sLibOpenIMU->frame.accel_raw_g, 3);
+        libOpenIMU_DispatchCopy(values, idx, pFrame->accel_raw_g, 3);
     }
     if (rt & IMU_RAW_ACCEL_CALI)
     {
-        libOpenIMU_DispatchCopy(values, idx, sLibOpenIMU->frame.accel_g, 3);
+        libOpenIMU_DispatchCopy(values, idx, pFrame->accel_g, 3);
     }
     if (rt & IMU_RAW_GYRO_RAW)
     {
-        libOpenIMU_DispatchCopy(values, idx, sLibOpenIMU->frame.gyro_raw_dps, 3);
+        libOpenIMU_DispatchCopy(values, idx, pFrame->gyro_raw_dps, 3);
     }
     if (rt & IMU_RAW_GYRO_CALI)
     {
-        libOpenIMU_DispatchCopy(values, idx, sLibOpenIMU->frame.gyro_dps, 3);
+        libOpenIMU_DispatchCopy(values, idx, pFrame->gyro_dps, 3);
     }
     if (rt & IMU_RAW_MAG_RAW)
     {
-        libOpenIMU_DispatchCopy(values, idx, sLibOpenIMU->frame.mag_raw_uT, 3);
+        libOpenIMU_DispatchCopy(values, idx, pFrame->mag_raw_uT, 3);
     }
     if (rt & IMU_RAW_MAG_CALI)
     {
-        libOpenIMU_DispatchCopy(values, idx, sLibOpenIMU->frame.mag_uT, 3);
+        libOpenIMU_DispatchCopy(values, idx, pFrame->mag_uT, 3);
     }
 }
 
@@ -788,9 +983,10 @@ static bool libOpenIMU_ParseFrame(const char *line)
     }
 
     sLibOpenIMU->frame.timestampMs = sLibOpenIMU_IO->getTickMs();
+    sLibOpenIMU->lastFrameTickMs = sLibOpenIMU->frame.timestampMs;
 
-    /* 按固定 token 顺序分发到被选中组，未选中组保持 0（初始化已 memset） */
-    libOpenIMU_DispatchTokens(values, &idx);
+    /* 按固定 token 顺序分发到被选中组，未选中组保持 0（初始化已清零） */
+    libOpenIMU_DispatchTokens(values, &idx, &sLibOpenIMU->frame);
 
     sLibOpenIMU->frameValid = true;
     return true;
@@ -843,7 +1039,7 @@ static float libOpenIMU_BytesToFloatLE(const uint8_t *p)
  * @return void
  * @note Order matches the fixed token order (attitude → accel_raw → accel_cali → gyro_raw → gyro_cali → mag_raw → mag_cali) | 顺序与固定token顺序一致
  */
-static void libOpenIMU_ParseHexFrameData(const uint8_t *data)
+static void libOpenIMU_ParseHexFrameData(libOpenIMU_Frame *pFrame, const uint8_t *data)
 {
     float values[LIBOPENIMU_FRAME_FLOAT_CNT_MAX];
     uint32_t off = 0;
@@ -856,17 +1052,124 @@ static void libOpenIMU_ParseHexFrameData(const uint8_t *data)
         off += 4;
     }
 
-    sLibOpenIMU->frame.timestampMs = sLibOpenIMU_IO->getTickMs();
+    pFrame->timestampMs = sLibOpenIMU_IO->getTickMs();
 
-    /* 按固定 token 顺序分发到被选中组，未选中组保持 0（初始化已 memset） */
-    libOpenIMU_DispatchTokens(values, &idx);
+    /* 按固定 token 顺序分发到被选中组，未选中组保持 0 */
+    libOpenIMU_DispatchTokens(values, &idx, pFrame);
+}
 
-    sLibOpenIMU->frameValid = true;
+/**
+ * @brief Plausibility check of a decoded HEX frame candidate | HEX 候选帧物理合理性校验
+ * @details HEX framing has no header/trailer, so any stray byte shifts the
+ *          alignment and would forever yield garbage. Checks that the selected
+ *          groups are finite and within physical bounds; used for byte-wise
+ *          resynchronization. | HEX 定帧无帧头帧尾，任何残留/丢失字节都会永久错位。
+ *          校验被选中组数值有限且在物理范围内，用于逐字节滑动重同步
+ * @param pFrame Candidate frame | 候选帧
+ * @return true = plausible; false = misaligned garbage | true=合理；false=错位垃圾数据
+ */
+static bool libOpenIMU_HexFramePlausible(const libOpenIMU_Frame *pFrame)
+{
+    const IMU_rawType rt = sLibOpenIMU->IMU_rawType;
+    const float *f;
+
+    /* NaN 检测（x != x）+ 各被选组幅值平方上界（同时排除 inf 与离谱值） */
+    if (rt & ( IMU_RAW_QUAT_BASE | IMU_RAW_QUAT_ADDITIONAL ))
+    {
+        float n2 = 0.0f;
+
+        for (uint8_t i = 0U; i < 4U; i++)
+        {
+            f = &pFrame->quat_wxyz[i];
+            if (( *f != *f ) || ( *f > 8.0f ) || ( *f < -8.0f ))
+            {
+                return false;
+            }
+            n2 += *f * *f;
+        }
+        if (( n2 < 0.04f ) || ( n2 > 4.0f )) /* |norm| 需在 0.2 ~ 2 */
+        {
+            return false;
+        }
+    }
+    if (rt & ( IMU_RAW_EULER_BASE | IMU_RAW_EULER_ADDITIONAL ))
+    {
+        for (uint8_t i = 0U; i < 3U; i++)
+        {
+            f = &pFrame->euler_deg[i];
+            if (( *f != *f ) || ( *f > 400.0f ) || ( *f < -400.0f ))
+            {
+                return false;
+            }
+        }
+    }
+    if (rt & ( IMU_RAW_ACCEL_RAW | IMU_RAW_ACCEL_CALI ))
+    {
+        const float *a = ( rt & IMU_RAW_ACCEL_RAW ) ? pFrame->accel_raw_g : pFrame->accel_g;
+        float n2 = 0.0f;
+
+        for (uint8_t i = 0U; i < 3U; i++)
+        {
+            if (( a[i] != a[i] ) || ( a[i] > 100.0f ) || ( a[i] < -100.0f ))
+            {
+                return false;
+            }
+            n2 += a[i] * a[i];
+        }
+        if (n2 > 400.0f) /* 合成幅值 ≤ 20 g */
+        {
+            return false;
+        }
+    }
+    if (rt & ( IMU_RAW_GYRO_RAW | IMU_RAW_GYRO_CALI ))
+    {
+        const float *g = ( rt & IMU_RAW_GYRO_RAW ) ? pFrame->gyro_raw_dps : pFrame->gyro_dps;
+        float n2 = 0.0f;
+
+        for (uint8_t i = 0U; i < 3U; i++)
+        {
+            if (( g[i] != g[i] ) || ( g[i] > 4000.0f ) || ( g[i] < -4000.0f ))
+            {
+                return false;
+            }
+            n2 += g[i] * g[i];
+        }
+        if (n2 > 4.0e6f) /* 合成幅值 ≤ 2000 dps */
+        {
+            return false;
+        }
+    }
+    if (rt & ( IMU_RAW_MAG_RAW | IMU_RAW_MAG_CALI ))
+    {
+        const float *m = ( rt & IMU_RAW_MAG_RAW ) ? pFrame->mag_raw_uT : pFrame->mag_uT;
+        float n2 = 0.0f;
+
+        for (uint8_t i = 0U; i < 3U; i++)
+        {
+            if (( m[i] != m[i] ) || ( m[i] > 2000.0f ) || ( m[i] < -2000.0f ))
+            {
+                return false;
+            }
+            n2 += m[i] * m[i];
+        }
+        if (n2 > 1.0e6f) /* 合成幅值 ≤ 1000 µT */
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 /**
  * @brief Receive and parse one binary-format frame | 接收并解析一帧二进制格式数据
- * @details Frame length is dynamic per IMU_rawType (hexFrameBytes), no trailer marker | 帧长按IMU_rawType动态（hexFrameBytes），无帧尾标记
+ * @details Frame length is dynamic per IMU_rawType (hexFrameBytes), no header or
+ *          trailer marker. A candidate frame is first decoded into a temporary
+ *          frame and plausibility-checked; on failure the head byte is dropped
+ *          and alignment retried (byte-wise resync), so stray bytes or lost
+ *          bytes self-heal instead of corrupting every following frame. |
+ *          帧长按IMU_rawType动态（hexFrameBytes），无帧头帧尾。候选帧先解码到
+ *          临时帧并做合理性校验，不合法则丢弃头部1字节重试对齐（逐字节重同步），
+ *          残留/丢失字节可自愈而不会污染后续所有帧
  * @return true = one valid frame was parsed; false = frame not yet complete | true=已解析到一帧有效数据；false=暂未收满一帧
  * @note Binary data may contain 0x0A, so line parsing cannot be used; framing must be by dynamic length | 二进制数据可能含0x0A，不能走行解析，必须按动态帧长定帧
  */
@@ -874,33 +1177,58 @@ static bool libOpenIMU_TryParseHexFrame(void)
 {
     /* 帧长按 IMU_rawType 动态生成（hexFrameBytes = 选中 float 个数 × 4，无帧头/帧尾） */
     const uint32_t hexFrameDataBytes = sLibOpenIMU->hexFrameBytes;
+    libOpenIMU_Frame candidate;
 
     /* 1) 搬入原始字节（不做行解析） */
     libOpenIMU_RxAccumulateBytes();
 
-    /* 2) 按动态帧长定帧（仅含被选中组），收满一帧即解析 */
+    /* 2) 按动态帧长定帧（仅含被选中组），收满一帧候选即解析校验 */
     if (sLibOpenIMU->rxLen >= hexFrameDataBytes)
     {
-        libOpenIMU_ParseHexFrameData(sLibOpenIMU->rxBuf);
-        sLibOpenIMU->rxLen -= hexFrameDataBytes;
-        memmove(sLibOpenIMU->rxBuf, sLibOpenIMU->rxBuf + hexFrameDataBytes, sLibOpenIMU->rxLen);
-        return true;
+        libOpenIMU_memset(&candidate, 0, sizeof(candidate));
+        libOpenIMU_ParseHexFrameData(&candidate, sLibOpenIMU->rxBuf);
+
+        if (libOpenIMU_HexFramePlausible(&candidate))
+        {
+            sLibOpenIMU->frame = candidate;
+            sLibOpenIMU->frameValid = true;
+            sLibOpenIMU->lastFrameTickMs = candidate.timestampMs;
+            sLibOpenIMU->rxLen -= hexFrameDataBytes;
+            libOpenIMU_memmove(sLibOpenIMU->rxBuf, sLibOpenIMU->rxBuf + hexFrameDataBytes, sLibOpenIMU->rxLen);
+            return true;
+        }
+
+        /* 候选帧不合理：帧对齐错位，丢弃头部 1 字节重新同步（等待后续字节继续尝试） */
+        sLibOpenIMU->rxLen--;
+        libOpenIMU_memmove(sLibOpenIMU->rxBuf, sLibOpenIMU->rxBuf + 1, sLibOpenIMU->rxLen);
+        return false;
     }
     return false;
 }
 
 /**
  * @brief Steady state: send AT+requestFrame and wait ≤3ms for one frame | 稳态：发送AT+requestFrame并在≤3ms内等待并解析一帧
+ * @details HEX mode additionally frames by response burst: the requestFrame
+ *          protocol is strictly 1 request → 1 response frame, so a quiet gap
+ *          (no new byte for LIBOPENIMU_FRAME_QUIET_US) marks the end of the
+ *          response packet. A burst that ends without a valid frame is dropped
+ *          entirely (never carried across bursts), so stray/lost bytes cannot
+ *          contaminate the next response. | HEX 模式按应答突发定帧：requestFrame
+ *          协议严格 1 请求→1 应答帧，安静超过 LIBOPENIMU_FRAME_QUIET_US 即视为
+ *          本应答包结束；包尾仍未凑满/未通过校验则整包丢弃（不跨包保留），
+ *          残留/丢失字节不会污染下一次应答
  * @return void
  * @note Wait window is LIBOPENIMU_FRAME_TIMEOUT_MS | 等待窗口为LIBOPENIMU_FRAME_TIMEOUT_MS
  */
 static void libOpenIMU_RequestFrame(void)
 {
-    uint32_t startUs;
+    uint64_t startUs;
+    uint64_t lastRxUs;
 
     libOpenIMU_SendCmd(LIBOPENIMU_CMD_REQUEST_FRAME);
 
     startUs = sLibOpenIMU_IO->getUs();
+    lastRxUs = startUs;
     do
     {
         if (sLibOpenIMU->uploadFormat == LIBOPENIMU_UPLOAD_FORMAT_STRING)
@@ -912,76 +1240,112 @@ static void libOpenIMU_RequestFrame(void)
         }
         else
         {
+            const uint16_t rxLenBefore = sLibOpenIMU->rxLen;
+
             if (libOpenIMU_TryParseHexFrame())
             {
                 return;
             }
+            if (sLibOpenIMU->rxLen != rxLenBefore)
+            {
+                /* 本轮有新字节：刷新突发计时 */
+                lastRxUs = sLibOpenIMU_IO->getUs();
+            }
+            else if ((sLibOpenIMU->rxLen > 0U) &&
+                     (libOpenIMU_TmrElapsedUs(lastRxUs) >= LIBOPENIMU_FRAME_QUIET_US))
+            {
+                /* 突发（应答包）已结束但未凑满/未通过校验：整包丢弃，
+                 * 下一请求的应答从干净对齐开始 */
+                sLibOpenIMU->rxLen = 0U;
+            }
         }
     } while (libOpenIMU_TmrElapsedUs(startUs) < (LIBOPENIMU_FRAME_TIMEOUT_MS * 1000));
+
+    /* 应答窗口超时仍有残留：整包丢弃，避免污染下一次应答 */
+    sLibOpenIMU->rxLen = 0U;
 }
 
 /**
- * @brief Detect the baudrate currently used by the OpenIMU module | 探测OpenIMU模组当前使用的波特率
- * @details Iterates all supported baudrates: switches the host UART, sends AT\r\n, waits for \r\nOK\r\n | 遍历支持的波特率：逐档切换主机串口、发送AT\r\n并等待\r\nOK\r\n响应
- * @return Matching libOpenIMU_BaudRate on hit, or LIBOPENIMU_BAUD_UNKNOWN if none match | 命中返回对应libOpenIMU_BaudRate；全部未命中返回LIBOPENIMU_BAUD_UNKNOWN
- * @note On a hit the host UART stays at the detected baudrate, no further switch needed | 命中后主机串口即保持在探测到的波特率上，无需再次切换
+ * @brief Device discovery: non-blocking per-baudrate AT probe | 设备发现：非阻塞逐波特率AT探测
+ * @details Used at boot and on steady-state data timeout (module power loss /
+ *          baudrate change). Each Poll advances the probe by one step:
+ *          switch host baud -> drain RX -> send AT\r\n -> wait OK for
+ *          LIBOPENIMU_BAUD_DETECT_TIMEOUT_MS. On OK the candidate baudrate is
+ *          adopted and the machine proceeds to SET_CONFIG_MODE. Candidates
+ *          start from the last known baudrate (module baud persists across
+ *          power cycles) and wrap through all supported values; a full failed
+ *          sweep restarts from the first candidate (device offline). |
+ *          开机与稳态数据超时恢复共用。每次 Poll 推进一步：切主机波特率 →
+ *          排空 RX → 发 AT\r\n → 等 OK（LIBOPENIMU_BAUD_DETECT_TIMEOUT_MS）。
+ *          命中即采用该波特率并进入 SET_CONFIG_MODE。候选从上一次已知波特率
+ *          开始（模组波特率断电保持），依次轮询全部支持值；整轮失败则从头
+ *          继续探测（设备离线）
+ * @return void
+ * @note Requires libOpenIMU_IO.setBaudrate; without it the machine proceeds
+ *       with the current baudrate unchanged. | 需 setBaudrate 回调；未提供时
+ *       保持当前波特率直接进入后续配置
  */
-libOpenIMU_BaudRate libOpenIMU_DetectBaudrate(void)
+static void libOpenIMU_InitStepDetectBaudrate(void)
 {
-    uint32_t i;
     char line[LIBOPENIMU_LINE_BUF_SIZE];
 
-    /* 未提供波特率切换回调：无法探测，按既有波特率继续 */
+    libOpenIMU_memset(line, 0, sizeof(line));
+
+    /* 未提供波特率切换回调：无法探测，保持当前波特率直接进入配置 */
     if (sLibOpenIMU_IO->setBaudrate == NULL)
     {
-        printf("[OpenIMU] baud detect skipped: setBaudrate not provided.\r\n");
-        return LIBOPENIMU_BAUD_UNKNOWN;
+        LIBOPENIMU_LOG("baud detect skipped: setBaudrate not provided.\r\n");
+        sLibOpenIMU->baud = LIBOPENIMU_BAUD_UNKNOWN;
+        libOpenIMU_SetState(LIBOPENIMU_STATE_SET_CONFIG_MODE);
+        return;
     }
 
-    for (i = 0; i < LIBOPENIMU_BAUD_COUNT; i++)
+    if (!sLibOpenIMU->cmdPending)
     {
-        uint32_t startMs;
-        bool gotOk = false;
-
-        /* 切换主机串口波特率并排空 RX（丢弃旧波特率残留数据） */
-        sLibOpenIMU_IO->setBaudrate(libOpenIMU_BaudValue[i]);
+        /* 本轮：切换主机到候选波特率，排空旧波特率残留，发 AT 探测 */
+        sLibOpenIMU_IO->setBaudrate(libOpenIMU_BaudValue[sLibOpenIMU->baudStep]);
         libOpenIMU_DrainRx();
-
-        /* 发送 AT 在线测试命令 */
         libOpenIMU_SendCmd(LIBOPENIMU_CMD_AT);
-
-        /* 短超时内等待精确的 OK 行（libOpenIMU_RxReadLine 已剥 CRLF） */
-        startMs = sLibOpenIMU_IO->getTickMs();
-        while (sLibOpenIMU_IO->getTickMs() - startMs < LIBOPENIMU_BAUD_DETECT_TIMEOUT_MS)
-        {
-            if (libOpenIMU_RxReadLine(line, sizeof(line)))
-            {
-                if (strcmp(line, "OK") == 0)
-                {
-                    gotOk = true;
-                    break;
-                }
-                /* 其他行（乱码/非 OK 响应）忽略 */
-            }
-        }
-
-        if (gotOk)
-        {
-            printf("[%d][OpenIMU] baud detected: %lu\r\n", sLibOpenIMU_IO->getTickMs(), (unsigned long)libOpenIMU_BaudValue[i]);
-            return (libOpenIMU_BaudRate)i;
-        }
-
-        /* 该档波特率未响应：打印以定位失败的波特率 */
-        printf("[%d][OpenIMU] baud probe failed: no OK response @ %lu\r\n", sLibOpenIMU_IO->getTickMs(), (unsigned long)libOpenIMU_BaudValue[i]);
+        sLibOpenIMU->lastCmdSendMs = sLibOpenIMU_IO->getTickMs();
+        sLibOpenIMU->cmdPending = true;
+        sLibOpenIMU->stateStartMs = sLibOpenIMU->lastCmdSendMs;
+        return;
     }
 
-    printf("[OpenIMU] baud detect failed: no supported baud responded.\r\n");
-    return LIBOPENIMU_BAUD_UNKNOWN;
+    /* 等待候选波特率下的 OK 应答（libOpenIMU_RxReadLine 已剥 CRLF） */
+    while (libOpenIMU_RxReadLine(line, sizeof(line)))
+    {
+        if (libOpenIMU_strcmp(line, "OK") == 0)
+        {
+            sLibOpenIMU->baud = (libOpenIMU_BaudRate)sLibOpenIMU->baudStep;
+            LIBOPENIMU_LOG("baud detected: %lu\r\n",
+                   (unsigned long)libOpenIMU_BaudValue[sLibOpenIMU->baudStep]);
+            libOpenIMU_SetState(LIBOPENIMU_STATE_SET_CONFIG_MODE);
+            return;
+        }
+        /* 其他行（乱码/非 OK 响应）忽略 */
+    }
+
+    /* 单档探测超时：切下一候选（整轮失败则从头继续探测，直到设备上线） */
+    if (sLibOpenIMU_IO->getTickMs() - sLibOpenIMU->stateStartMs >= LIBOPENIMU_BAUD_DETECT_TIMEOUT_MS)
+    {
+        LIBOPENIMU_LOG("baud probe failed: no OK response @ %lu\r\n",
+               (unsigned long)libOpenIMU_BaudValue[sLibOpenIMU->baudStep]);
+        sLibOpenIMU->cmdPending = false;
+        sLibOpenIMU->baudStep++;
+        if (sLibOpenIMU->baudStep >= (uint8_t)LIBOPENIMU_BAUD_COUNT)
+        {
+            sLibOpenIMU->baudStep = 0U;
+        }
+    }
 }
 
 /**
  * @brief Initialize the module and reset the state machine to INIT | 初始化模块并复位状态机到INIT
- * @details Detects the baudrate first, then enters the initialization state machine | 先探测波特率，再进入初始化状态机
+ * @details Resets the runtime state; baudrate discovery runs non-blocking in
+ *          the DETECT_BAUDRATE state after the first Poll calls (no blocking
+ *          probe inside Init). | 复位运行状态；波特率探测在首次 Poll 后由
+ *          DETECT_BAUDRATE 状态非阻塞执行（Init 内不阻塞探测）
  * @param pIo Platform IO abstraction (time, UART read/write) | 平台IO抽象（时间与串口读写回调）
  * @param pInst Module state instance to operate on | 模块运行状态实例
  * @param uploadFormat Upload format (string or hex) | 上传格式（字符串或十六进制）
@@ -994,37 +1358,38 @@ void libOpenIMU_Init(libOpenIMU_IO *pIo, libOpenIMU_TypeDef *pInst, libOpenIMU_U
 {
     sLibOpenIMU_IO = pIo;
     sLibOpenIMU = pInst;
-    memset(sLibOpenIMU, 0, sizeof(*sLibOpenIMU));
+    libOpenIMU_memset(sLibOpenIMU, 0, sizeof(*sLibOpenIMU));
     sLibOpenIMU->uploadFormat = uploadFormat;
 
-    /* 保存上传内容组合并动态生成上传格式命令/校验串/期望帧长（未选中组经 memset 保持 0）；
+    /* 保存上传内容组合并计算期望帧长（未选中组在帧内保持 0）；
      * 姿态 token 必须由调用方显式指定（无通用意图位），驱动不读取 algFilterType */
     sLibOpenIMU->IMU_rawType = IMU_rawType;
-    libOpenIMU_BuildUploadFormat(IMU_rawType, uploadFormat);
+    libOpenIMU_ResolveUploadFormat(IMU_rawType);
 
     /* 保存目标波特率（UNKNOWN=不更改，保持探测值）；SET_BAUDRATE 状态按此配置模组波特率 */
     sLibOpenIMU->targetBaud = targetBaud;
-
-    /* 先探测模组当前波特率（成功后主机串口已保持在该波特率），再进入初始化状态机 */
-    sLibOpenIMU->baud = libOpenIMU_DetectBaudrate();
 
     libOpenIMU_SetState(LIBOPENIMU_STATE_INIT);
 }
 
 /**
  * @brief State machine advance, called every loop by IMUSample_task | 状态机推进（由IMUSample_task每轮调用）
- * @return void
+ * @return LIBOPENIMU_OK 本轮处理正常；LIBOPENIMU_ERR_NO_MEMORY 初始化期临时缓冲
+ *         分配失败（本轮被跳过，后续自动重试；错误码同时记录于 lastError）
  * @note Must be called periodically | 需周期性调用
  */
-void libOpenIMU_Poll(void)
+libOpenIMU_Error libOpenIMU_Poll(void)
 {
     switch (sLibOpenIMU->state)
     {
     case LIBOPENIMU_STATE_INIT:
-        /* 上电/启动等待已由移植层 libOpenIMU_Portable_Init（bootInitDelayMs）完成，先进入 config 模式
-         * （AT+UARTCFG/SETLED 等仅 config 模式有效），再进入 SET_BAUDRATE */
-        libOpenIMU_DrainRx();
-        libOpenIMU_SetState(LIBOPENIMU_STATE_SET_CONFIG_MODE);
+        /* 上电/启动等待已由移植层 libOpenIMU_Portable_Init（bootInitDelayMs）完成，
+         * 进入设备发现阶段：非阻塞逐波特率探测（也作为数据超时的恢复入口） */
+        libOpenIMU_SetState(LIBOPENIMU_STATE_DETECT_BAUDRATE);
+        break;
+
+    case LIBOPENIMU_STATE_DETECT_BAUDRATE:
+        libOpenIMU_InitStepDetectBaudrate();
         break;
 
     case LIBOPENIMU_STATE_SET_BAUDRATE:
@@ -1036,10 +1401,18 @@ void libOpenIMU_Poll(void)
     case LIBOPENIMU_STATE_SET_UPLOADFORMAT:
     case LIBOPENIMU_STATE_VERIFY_UPLOADFORMAT:
     case LIBOPENIMU_STATE_SET_REQUEST_MEASUREMENT:
-        libOpenIMU_InitStep();
-        break;
+        return libOpenIMU_InitStep();
 
     case LIBOPENIMU_STATE_MEASUREMENT:
+        /* 数据看门狗：连续 LIBOPENIMU_DATA_TIMEOUT_MS 未解析到帧（模组断电/
+         * 波特率变更等），回到设备发现阶段重新探测波特率 */
+        if (sLibOpenIMU_IO->getTickMs() - sLibOpenIMU->lastFrameTickMs >= LIBOPENIMU_DATA_TIMEOUT_MS)
+        {
+            LIBOPENIMU_LOG("no data for %ums, re-enter device discovery.\r\n",
+                   (unsigned int)LIBOPENIMU_DATA_TIMEOUT_MS);
+            libOpenIMU_SetState(LIBOPENIMU_STATE_DETECT_BAUDRATE);
+            break;
+        }
         libOpenIMU_RequestFrame();
         break;
 
@@ -1047,6 +1420,7 @@ void libOpenIMU_Poll(void)
         libOpenIMU_SetState(LIBOPENIMU_STATE_INIT);
         break;
     }
+    return LIBOPENIMU_OK;
 }
 
 /**

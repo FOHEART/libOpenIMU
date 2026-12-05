@@ -95,8 +95,19 @@ typedef enum {
 	LIBOPENIMU_STATE_SET_UPLOADFORMAT        = 4,  /*!< 发送 AT+UPLOADFORMAT=string,quat_additional,accel_cali,gyro_cali,mag_cali，等待 OK */
 	LIBOPENIMU_STATE_VERIFY_UPLOADFORMAT     = 5,  /*!< 发送 AT+UPLOADFORMAT=?，校验上传格式生效 */
 	LIBOPENIMU_STATE_SET_REQUEST_MEASUREMENT = 6,  /*!< 发送 AT+MODE=requestMeasurement，等待 OK */
-	LIBOPENIMU_STATE_MEASUREMENT             = 7   /*!< 稳态：AT+requestFrame 逐帧请求并解析 */
+	LIBOPENIMU_STATE_MEASUREMENT             = 7,  /*!< 稳态：AT+requestFrame 逐帧请求并解析 */
+	LIBOPENIMU_STATE_DETECT_BAUDRATE         = 8   /*!< 设备发现：非阻塞逐波特率发 AT\\r\\n 探测设备是否在线（开机与数据超时恢复共用） */
 }libOpenIMU_State;
+
+/** @brief 库函数执行错误码
+ * @details 动态内存（初始化期临时缓冲）分配失败等执行错误通过该码上报；
+ *          libOpenIMU_Poll 返回最近一次执行的错误码，亦可经
+ *          libOpenIMU_GetLastError() 随时查询。
+ */
+typedef enum {
+	LIBOPENIMU_OK          = 0,  /*!< 执行成功 */
+	LIBOPENIMU_ERR_NO_MEMORY = 1, /*!< 堆内存不足：初始化期临时缓冲（行缓冲/校验串）分配失败，本轮处理被跳过，库将在后续 Poll 中自动重试 */
+}libOpenIMU_Error;
 
 /** @} */
 
@@ -127,7 +138,7 @@ typedef struct
 typedef struct
 {
 	uint32_t ( *getTickMs )( void );                     /*!< 获取当前毫秒（支持 32 位回绕） */
-	uint32_t ( *getUs )( void );                         /*!< 获取当前微秒（自由运行计数器原始值） */
+	uint64_t ( *getUs )( void );                         /*!< 获取当前微秒（64 位单调递增，自开机起累计，不做 32 位截断） */
 	void ( *delayMs )( uint32_t ms );                    /*!< 延时等待（ms），基于 getTickMs 计时，由移植层实现 */
 	uint32_t ( *rxAvailable )( void );                   /*!< 串口可读字节数 */
 	uint32_t ( *read )( uint8_t *pBuf, uint32_t len );   /*!< 串口读，返回实际读取字节数 */
@@ -135,25 +146,35 @@ typedef struct
 	void ( *setBaudrate )( uint32_t baud );              /*!< 主机串口波特率切换（波特率探测用），由移植层实现 */
 	void ( *powerOn )( void );                           /*!< 模组电源开启，由移植层实现 */
 	void ( *powerOff )( void );                          /*!< 模组电源关闭，由移植层实现 */
-	uint32_t fullCycleUs;                                /*!< 微秒计数器满周期（us），用于回绕计算 */
 	uint32_t bootInitDelayMs;                            /*!< 上电后等待模组初始化完成延时（ms），默认 LIBOPENIMU_BOOT_INIT_DELAY_MS */
 	XFPK_Type ( *getXfpkType )( void );                  /*!< 读取节点配置的算法滤波类型 */
 }libOpenIMU_IO;
 #pragma pack()
 
 /** @def LIBOPENIMU_RX_BUF_SIZE
- * @brief UART6 接收累积缓冲大小（缓存未成行的数据）
+ * @brief UART6 接收累积缓冲大小（缓存未成行/未成帧的数据）
  * @note 必须 >= LIBOPENIMU_LINE_BUF_SIZE（192）：IMU_RAW_ALL 的 13 个浮点
  *       字符串帧在带符号/小数时可能超过 128 字节，缓冲过小会丢掉行首字节，
  *       导致 '\n' 到达时行被截断、ParseFrame 数值不足而整帧被丢弃。
+ * @note 缓冲同时是 HEX 模式的定帧缓冲：缓冲满时会丢弃最旧字节（破坏帧对齐），
+ *       40 字节帧 @100Hz（4KB/s）下 512 字节可吸收约 128ms 的主机阻塞/模组
+ *       停顿，配合库内的候选帧校验+逐字节重同步可自愈。主机侧另有更早的
+ *       DMA 环形缓冲（uart_manager，应 >= 本缓冲），两级缓冲按阻塞容忍时间配置。
  */
-#define LIBOPENIMU_RX_BUF_SIZE (192)
+#define LIBOPENIMU_RX_BUF_SIZE (512)
 
 /** @def LIBOPENIMU_BOOT_INIT_DELAY_MS
  * @brief 上电后等待模组初始化完成的延时（ms），默认 300ms
  *        承载于 libOpenIMU_IO.bootInitDelayMs，由移植层上电流程使用
  */
 #define LIBOPENIMU_BOOT_INIT_DELAY_MS (500)
+
+/** @def LIBOPENIMU_PWR_CYCLE_DELAY_MS
+ * @brief 断电保持延时（ms）：移植层断开模组电源后、重新上电前的等待时间，
+ *        保证模组彻底掉电复位。与上电后的 bootInitDelayMs 各自独立，互不影响。
+ *        移植层若需调整电源时序应修改本宏，不要复用 bootInitDelayMs。
+ */
+#define LIBOPENIMU_PWR_CYCLE_DELAY_MS (100)
 
 /** @def LIBOPENIMU_UPLOADFORMAT_BUF_SIZE
  * @brief 上传格式命令/校验串缓冲区大小
@@ -176,19 +197,18 @@ typedef struct
 	bool formatSeen;                       /*!< 校验状态：已看到期望的 +UploadFormat 行 */
 	bool frameValid;                       /*!< 最新帧是否有效 */
 	libOpenIMU_UploadFormat uploadFormat;  /*!< 上传格式（libOpenIMU_Init 参数传入） */
-	IMU_rawType IMU_rawType;               /*!< 上传内容组合位域（libOpenIMU_Init 参数传入） */
-	char uploadFormatCmdStr[LIBOPENIMU_UPLOADFORMAT_BUF_SIZE];   /*!< 动态生成 AT+UPLOADFORMAT=string,<list>\r\n */
-	char uploadFormatCmdHex[LIBOPENIMU_UPLOADFORMAT_BUF_SIZE];   /*!< 动态生成 AT+UPLOADFORMAT=hex,<list>\r\n */
-	char expectedUploadFormat[LIBOPENIMU_UPLOADFORMAT_BUF_SIZE]; /*!< 动态生成期望校验串 <fmt>,<list> */
+	IMU_rawType IMU_rawType;               /*!< 上传内容组合位域（libOpenIMU_Init 参数传入，经安全回退归一化） */
 	uint8_t frameFloatCount;               /*!< 期望 float 个数 = Σ 选中组 float 数 */
 	uint16_t hexFrameBytes;                /*!< 二进制帧字节数 = frameFloatCount * 4 */
-	libOpenIMU_BaudRate baud;              /*!< 探测到的模组当前波特率（libOpenIMU_Init 探测确定） */
+	libOpenIMU_BaudRate baud;              /*!< 探测到的模组当前波特率（DETECT_BAUDRATE 状态探测确定） */
 	libOpenIMU_BaudRate targetBaud;        /*!< 目标波特率（libOpenIMU_Init 参数传入；UNKNOWN=不更改，保持探测值） */
-	uint8_t baudStep;                      /*!< SET_BAUDRATE 状态多步序列子步计数 */
+	uint8_t baudStep;                      /*!< SET_BAUDRATE 状态多步序列子步计数 / DETECT_BAUDRATE 状态当前探测候选索引 */
 	uint32_t lastCmdSendMs;                /*!< 上一次向模组发送命令的时间 ms（非 MEASUREMENT 发送间隔节流用） */
+	uint32_t lastFrameTickMs;              /*!< 最近一次成功解析到帧的时刻 ms（稳态数据超时恢复用） */
 	libOpenIMU_Frame frame;                /*!< 最新有效帧 */
 	uint8_t rxBuf[LIBOPENIMU_RX_BUF_SIZE]; /*!< UART6 接收累积缓冲 */
 	uint16_t rxLen;                        /*!< 累积缓冲有效长度 */
+	uint8_t lastError;                     /*!< 最近一次执行错误码（libOpenIMU_Error；经 GetLastError 查询） */
 }libOpenIMU_TypeDef;
 #pragma pack()
 
@@ -202,7 +222,10 @@ typedef struct
  * @param IMU_rawType  上传内容组合位域（姿态 token 必须显式指定一个：quat_base/quat_additional/
  *                     euler_base/euler_additional；附加传感器按位或自由组合；IMU_RAW_ALL=全量）
  * @param targetBaud   目标波特率（传具体值如 LIBOPENIMU_BAUD_3000000 时，探测后把模组配置为该波特率；传 LIBOPENIMU_BAUD_UNKNOWN 表示不更改，保持探测值）
- * @note 需在调用本函数前完成底层串口（UART6）初始化
+ * @note 需在调用本函数前完成底层串口（UART6）初始化与 setBaudrate 回调配置。
+ *       波特率探测不在本函数内阻塞执行：Init 后状态机首先进入
+ *       LIBOPENIMU_STATE_DETECT_BAUDRATE（非阻塞逐波特率发 AT\\r\\n 探测），
+ *       命中后自动继续 config → 上传格式 → requestMeasurement 稳态。
  */
 void libOpenIMU_Init(
 	 libOpenIMU_IO *pIo, 
@@ -213,18 +236,20 @@ void libOpenIMU_Init(
  );
 
 /**
- * @brief 探测 OpenIMU 模组当前使用的波特率
- * @retval 命中返回对应的 libOpenIMU_BaudRate 枚举；全部候选均未命中返回 LIBOPENIMU_BAUD_UNKNOWN
- * @note  需 libOpenIMU_IO.setBaudrate 回调（由移植层提供）；遍历模组支持的波特率，逐档切换主机
- *        串口、发送 AT\r\n 并等待 \r\nOK\r\n 响应；命中后主机串口即保持在探测到的波特率上
- */
-libOpenIMU_BaudRate libOpenIMU_DetectBaudrate( void );
-
-/**
  * @brief 轮询处理 OpenIMU 模组（状态机推进、数据接收与解析）
+ * @retval LIBOPENIMU_OK          本轮处理正常
+ * @retval LIBOPENIMU_ERR_NO_MEMORY 初始化期临时缓冲分配失败，本轮被跳过
+ *         （命令保持 pending，后续 Poll 自动重试；亦可经 GetLastError 查询）
  * @note 需周期性调用
  */
-void libOpenIMU_Poll( void );
+libOpenIMU_Error libOpenIMU_Poll( void );
+
+/**
+ * @brief 查询最近一次执行的错误码（libOpenIMU_Error）
+ * @retval LIBOPENIMU_OK 自上次错误清除后无错误；进入稳态 MEASUREMENT 或
+ *         重新 Init 时错误码会被清零
+ */
+libOpenIMU_Error libOpenIMU_GetLastError( void );
 
 /**
  * @brief 获取最新有效帧数据
@@ -233,6 +258,19 @@ void libOpenIMU_Poll( void );
  * @retval false 暂无可用的有效帧
  */
 bool libOpenIMU_GetFrame( libOpenIMU_Frame *pFrame );
+
+/**
+ * @brief 设置库运行日志打印开关（波特率探测/配置状态机/校验等非数据打印）
+ * @param enable 1=打印（默认），0=关闭；数据帧打印不受此开关影响，
+ *               由应用层决定是否调用 libOpenIMU_PrintFrameGroups() 等接口。
+ * @note 运行期开关，不复位不持久；复位后恢复默认开启。
+ */
+void libOpenIMU_SetLogEnable( uint8_t enable );
+
+/**
+ * @brief 获取库运行日志打印开关（1=开，0=关）
+ */
+uint8_t libOpenIMU_GetLogEnable( void );
 
 /**
  * @brief 打印最新有效帧数据（调试用）

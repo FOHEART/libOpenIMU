@@ -25,14 +25,13 @@
 
 ## 2. 平台抽象接口（libOpenIMU_IO）
 
-**必须**实现：时间（`getTickMs`/`getUs`/`fullCycleUs`/`delayMs`）与串口（`rxAvailable`/`read`/`write`）；**可选**：`setBaudrate`、`powerOn`/`powerOff`、`bootInitDelayMs`、`getXfpkType`。
+**必须**实现：时间（`getTickMs`/`getUs`/`delayMs`）与串口（`rxAvailable`/`read`/`write`）；**可选**：`setBaudrate`、`powerOn`/`powerOff`、`bootInitDelayMs`、`getXfpkType`。
 
 | 成员 | 语义要求 | STM32H5 参考实现（`libOpenIMU_portable.c`） |
 |------|----------|----------------------------------------------|
 | `getTickMs` | 毫秒计数，支持 32 位回绕 | `HAL_GetTick()` |
-| `getUs` | **1 MHz 自由运行计数器原始值**；用于稳态 3 ms 帧等待窗口 | `(uint32_t)__HAL_TIM_GetCounter(&htim5)`（TIM5） |
+| `getUs` | **64 位单调递增微秒数（自开机起累计）**；用于稳态 3 ms 帧等待窗口与应答突发（包边界）判定 | `user_tmr_get_us()`（TIM5 1 MHz + 64 位溢出基准） |
 | `delayMs` | 忙等延时，基于 `getTickMs` 计时 | `libOpenIMU_Portable_DelayMs`（tick 差值忙等） |
-| `fullCycleUs` | 计数器回绕周期（us） | `1000000UL`（TIM5 ARR=1e6-1，**在 Init 运行时填充**） |
 | `rxAvailable` | 接收缓冲可读字节数 | `uart_manager_rx_available(UART_MANAGER_UART6)` |
 | `read` | 从接收缓冲读取，返回实际字节数 | `uart_manager_read(UART_MANAGER_UART6, ...)` |
 | `write` | 发送 len 字节 | `uart_manager_send_blocking(...)`（见 §4） |
@@ -41,7 +40,7 @@
 | `bootInitDelayMs` | 上电等待模组初始化（默认 300；本工程 500） | 初始化器填 `LIBOPENIMU_BOOT_INIT_DELAY_MS` |
 | `getXfpkType` | 算法滤波类型查询（预留；不决定姿态 token，token 由调用方在 `raw_type` 显式指定） | 按 `user_deviceConfig` 的 `algFilterType`：`XFPK_Base`→Base，否则 Additional |
 
-> ⚠️ `getUs()` 返回**计数器原始值**，不是“自开机以来的微秒数”；回绕由协议逻辑用 `fullCycleUs` 修正。
+> ⚠️ `getUs()` 返回 **64 位单调递增微秒数**（uint64_t，自开机起累计，回绕周期约 58.4 万年）；库内经过时间直接相减，不再需要回绕修正。
 
 ---
 
@@ -106,11 +105,10 @@ void libOpenIMU_Portable_Init(libOpenIMU_UploadFormat uploadFormat,
 
     /* 开机时序：断电 100 ms → 上电 → 等待模组启动（bootInitDelayMs） */
     libOpenIMU_Portable_PowerOff();
-    libOpenIMU_Portable_DelayMs(LIBOPENIMU_PORT_PWR_CYCLE_DELAY_MS);
+    libOpenIMU_Portable_DelayMs(LIBOPENIMU_PWR_CYCLE_DELAY_MS);
     libOpenIMU_Portable_PowerOn();
     libOpenIMU_Portable_DelayMs(g_libopenimu_io.bootInitDelayMs);
 
-    g_libopenimu_io.fullCycleUs = 1000000UL;   /* 运行时填充，勿放静态初始化器 */
     libOpenIMU_Init(&g_libopenimu_io, &g_libopenimu, uploadFormat,
                     raw_type, targetBaud);
     s_libopenimu_ready = 1U;
@@ -134,7 +132,8 @@ libOpenIMU_Portable_Init(LIBOPENIMU_UPLOAD_FORMAT_STRING,
 libOpenIMU_Portable_Poll();
 ```
 
-- 初始化内部先 `libOpenIMU_DetectBaudrate()`（逐档切主机波特率发 `AT` 等 OK，每档 100 ms），随后状态机自动完成 config 模式 →（可选）目标波特率 → LED 关闭 → 上传格式 → 校验 → requestMeasurement 稳态。
+- 初始化后状态机首先进入 **`DETECT_BAUDRATE`（设备发现，非阻塞）**：每次 Poll 推进一步——切换主机波特率 → 排空 RX → 发 `AT` → 等 OK（每档 100 ms）；候选从上一次已知波特率开始（模组波特率断电保持），整轮失败从头继续，直到设备应答。命中后自动完成 config 模式 →（可选）目标波特率 → LED 关闭 → 上传格式 → 校验 → requestMeasurement 稳态。
+- **稳态数据看门狗**：`MEASUREMENT` 下连续 `LIBOPENIMU_DATA_TIMEOUT_MS`（1000 ms）未解析到帧（模组断电/波特率变更），自动重新进入 `DETECT_BAUDRATE` 重新发现设备；恢复全程非阻塞，无需应用干预。
 - 稳态每次 Poll 发 `AT+requestFrame` 并 ≤3 ms 解析一帧。
 
 ### 3.4 读取数据
@@ -187,8 +186,7 @@ if (libOpenIMU_Portable_GetFrame(&frame))
 | 项 | 要求 | 本工程参考 |
 |----|------|-----------|
 | 毫秒 | 1 ms tick，32 位回绕安全 | `HAL_GetTick()`（SysTick） |
-| 微秒 | **1 MHz 自由运行计数器**，读原始值 | TIM5，ARR = 1e6-1（ARR=0xFFFFFFFF 时满周期取 0xFFFFFFFF 亦可） |
-| 满周期 | `fullCycleUs`，运行时填充 | `1000000UL` |
+| 微秒 | **64 位单调递增微秒数**（1 MHz 计数 + 溢出基准扩展，自开机起累计） | `user_tmr_get_us()`（TIM5 + 更新中断基准） |
 
 ---
 
@@ -217,18 +215,20 @@ if (libOpenIMU_Portable_GetFrame(&frame))
 ## 7. 协议状态机（简介）
 
 ```
-波特率探测（libOpenIMU_DetectBaudrate：逐候选 → setBaudrate → AT → 等 OK）
-  → INIT
+INIT
+  → DETECT_BAUDRATE         (设备发现：非阻塞逐候选 → setBaudrate → AT → 等 OK；
+                             稳态数据超时 1000ms 亦回到此状态)
   → SET_CONFIG_MODE         (AT+MODE=config)
   → SET_BAUDRATE            (可选；OK 确认式切换见 §3.5)
-  → SET_LED_OFF             (AT+SETLED=OFF；本工程移植层直接跳过)
+  → SET_LED_OFF             (AT+SETLED=OFF)
   → SET_UPLOADFORMAT        (AT+UPLOADFORMAT=string,quat_*,accel_cali,gyro_cali)
   → VERIFY_UPLOADFORMAT     (AT+UPLOADFORMAT=? 校验期望串)
   → SET_REQUEST_MEASUREMENT (AT+MODE=requestMeasurement)
-  → MEASUREMENT             (稳态：AT+requestFrame 逐帧请求解析)
+  → MEASUREMENT             (稳态：AT+requestFrame 逐帧请求解析；
+                             数据超时 1000ms → 回到 DETECT_BAUDRATE)
 ```
 
-- 每状态等 `OK`，超时重试，超上限自动重新初始化，不阻塞任务；初始化阶段命令发送有 100 ms 最小间隔节流。
+- 每状态等 `OK`，超时重试，超上限自动重新初始化，不阻塞任务；初始化阶段命令发送有 100 ms 最小间隔节流；设备发现阶段每候选 100 ms 超时，全部轮询非阻塞。
 
 ---
 
@@ -237,12 +237,12 @@ if (libOpenIMU_Portable_GetFrame(&frame))
 | 现象 | 原因/排查 |
 |------|-----------|
 | `state=7` 但持续 `no fresh frame`（总线上有数据） | 上传组合与模组实际输出不符（如 mag 未输出）或行缓冲截断，见 §6 ⚠️；本工程移植层提供 `libOpenIMU_Portable_GetLastRxLine()` 打印最近一行原文辅助定位 |
+| 模组运行中断电后自动恢复 | 正常：稳态数据看门狗（1000 ms 无帧）触发，状态机回到 `DETECT_BAUDRATE` 重新发现设备（从上一次已知波特率起探测），日志可见 `no data for 1000ms, re-enter device discovery` |
 | 波特率切换后主机仍用旧波特率重发 `AT+UARTCFG` | 模组先切波特率再回 OK，OK 行被截断；按 §3.5 用原始字节流确认 OK 后再切主机波特率 |
 | `baud probe failed` 全部失败后命中某一档 | 正常：模组已持久化波特率（断电不失），只有该档能收到 OK |
 | 初始化日志/启动版本打印丢失 | printf 重定向到串口管理器，必须在该管理器 `init` 之后输出 |
 | 开机无 TX 波形 | `write` 用阻塞发送；检查是否误用中断/FIFO 链路 |
 | 某些字段恒为 0 | `IMU_rawType` 未选中的组不上传/解析，保持 0 |
-| 编译报 `fullCycleUs` 非常量 | 不能放静态初始化器，改到 `Init()` 运行时填充 |
 
 ---
 
