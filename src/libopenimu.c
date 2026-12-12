@@ -216,6 +216,19 @@ uint8_t libOpenIMU_GetDataPrintEnable( void )
     return (sLibOpenIMU != NULL) ? sLibOpenIMU->dataPrintEnable : 0U;
 }
 
+void libOpenIMU_SetLedBlinkEnable( uint8_t enable )
+{
+    if (sLibOpenIMU != NULL)
+    {
+        sLibOpenIMU->ledBlinkEnable = (enable != 0U) ? 1U : 0U;
+    }
+}
+
+uint8_t libOpenIMU_GetLedBlinkEnable( void )
+{
+    return (sLibOpenIMU != NULL) ? sLibOpenIMU->ledBlinkEnable : 0U;
+}
+
 /**
  * @brief Record the last execution error code | 记录最近一次执行的错误码
  * @param err Error code to record | 待记录的错误码
@@ -281,6 +294,12 @@ static const uint32_t libOpenIMU_BaudValue[LIBOPENIMU_BAUD_COUNT] = {
  */
 static void libOpenIMU_SetState(libOpenIMU_State state)
 {
+    /* 模组状态 LED 闪烁开启时跳过 AT+SETLED=OFF，直接进入上传格式配置 */
+    if ((state == LIBOPENIMU_STATE_SET_LED_OFF) && (sLibOpenIMU->ledBlinkEnable != 0U))
+    {
+        LIBOPENIMU_LOG("status LED blink enabled, skip SETLED=OFF\r\n");
+        state = LIBOPENIMU_STATE_SET_UPLOADFORMAT;
+    }
     sLibOpenIMU->state = state;
     sLibOpenIMU->cmdPending = false;
     sLibOpenIMU->retryCount = 0;
@@ -1512,6 +1531,7 @@ void libOpenIMU_Init(libOpenIMU_IO *pIo, libOpenIMU_TypeDef *pInst, libOpenIMU_U
      * 实时数据帧打印开关默认关闭（AT+IMUDATA 运行期开启） */
     sLibOpenIMU->hostInited = 1U;
     sLibOpenIMU->dataPrintEnable = 0U;
+    sLibOpenIMU->ledBlinkEnable = 0U;
 
     libOpenIMU_SetState(LIBOPENIMU_STATE_INIT);
 }
@@ -1543,10 +1563,21 @@ libOpenIMU_Error libOpenIMU_Poll(void)
         break;
 
     case LIBOPENIMU_STATE_SET_CONFIG_MODE:
-    case LIBOPENIMU_STATE_SET_LED_OFF:
     case LIBOPENIMU_STATE_SET_UPLOADFORMAT:
     case LIBOPENIMU_STATE_VERIFY_UPLOADFORMAT:
     case LIBOPENIMU_STATE_SET_REQUEST_MEASUREMENT:
+        ret = libOpenIMU_InitStep();
+        break;
+
+    case LIBOPENIMU_STATE_SET_LED_OFF:
+        /* 运行期开启闪烁：若尚未离开该状态，直接跳过 SETLED=OFF */
+        if (sLibOpenIMU->ledBlinkEnable != 0U)
+        {
+            /* 可能已有 SETLED=OFF 命令在途：丢弃其残余应答，避免误当作下一步的 OK */
+            libOpenIMU_DrainRx();
+            libOpenIMU_SetState(LIBOPENIMU_STATE_SET_UPLOADFORMAT);
+            break;
+        }
         ret = libOpenIMU_InitStep();
         break;
 

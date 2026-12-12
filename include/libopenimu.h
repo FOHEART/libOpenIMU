@@ -218,6 +218,7 @@ typedef struct
 	IMU_rawType IMU_rawType;               /*!< 上传内容组合位域（经 libOpenIMU_ResolveUploadFormat 安全回退归一化） */
 	libOpenIMU_BaudRate targetBaud;        /*!< 目标波特率；UNKNOWN=不更改，保持探测值 */
 	uint8_t dataPrintEnable;               /*!< 实时数据帧打印开关（默认 0；应用层打印行为开关，AT+IMUDATA 运行期控制） */
+	uint8_t ledBlinkEnable;                /*!< 模组状态 LED 闪烁开关：0=关闭（默认，初始化发 AT+SETLED=OFF），1=开启（跳过 SETLED=OFF，保持模组默认闪烁） */
 	uint8_t frameFloatCount;               /*!< 期望 float 个数 = Σ 选中组 float 数 */
 	uint16_t hexFrameBytes;                /*!< 二进制帧字节数 = frameFloatCount * 4 */
 
@@ -312,6 +313,18 @@ void libOpenIMU_SetDataPrintEnable( uint8_t enable );
  * @brief 获取实时数据帧打印开关（1=开，0=关；实例未初始化时返回 0）
  */
 uint8_t libOpenIMU_GetDataPrintEnable( void );
+
+/**
+ * @brief 设置模组状态 LED 闪烁开关（1=开启，0=关闭）
+ * @note 运行期开关，不持久：开启时初始化状态机跳过 AT+SETLED=OFF，
+ *       由模组保持上电后的默认闪烁；关闭时按原流程发送 AT+SETLED=OFF。
+ */
+void libOpenIMU_SetLedBlinkEnable( uint8_t enable );
+
+/**
+ * @brief 获取模组状态 LED 闪烁开关（1=开启，0=关闭）
+ */
+uint8_t libOpenIMU_GetLedBlinkEnable( void );
 
 /**
  * @brief 获取最新有效帧数据
