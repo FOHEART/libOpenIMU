@@ -376,6 +376,10 @@ static void libOpenIMU_DrainRx(void)
  */
 static void libOpenIMU_SendCmd(const char *cmd)
 {
+    if (sLibOpenIMU_IO->onTxStart != NULL)
+    {
+        sLibOpenIMU_IO->onTxStart();
+    }
     sLibOpenIMU_IO->write((const uint8_t *)cmd, libOpenIMU_strlen(cmd));
 }
 
@@ -1402,6 +1406,10 @@ static void libOpenIMU_RequestFrame(void)
             {
                 sLibOpenIMU->lastSlaveRxUs = sLibOpenIMU_IO->getUs();
                 sLibOpenIMU->lastRttUs = sLibOpenIMU->lastSlaveRxUs - txStartUs;
+                if (sLibOpenIMU_IO->onRxComplete != NULL)
+                {
+                    sLibOpenIMU_IO->onRxComplete();
+                }
                 return;
             }
         }
@@ -1413,6 +1421,10 @@ static void libOpenIMU_RequestFrame(void)
             {
                 sLibOpenIMU->lastSlaveRxUs = sLibOpenIMU_IO->getUs();
                 sLibOpenIMU->lastRttUs = sLibOpenIMU->lastSlaveRxUs - txStartUs;
+                if (sLibOpenIMU_IO->onRxComplete != NULL)
+                {
+                    sLibOpenIMU_IO->onRxComplete();
+                }
                 return;
             }
             if (sLibOpenIMU->rxLen != rxLenBefore)
