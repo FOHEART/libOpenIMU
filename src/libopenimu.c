@@ -1382,14 +1382,17 @@ static bool libOpenIMU_TryParseHexFrame(void)
  * @return void
  * @note Wait window is LIBOPENIMU_FRAME_TIMEOUT_MS | 等待窗口为LIBOPENIMU_FRAME_TIMEOUT_MS
  * @note Records lastHostTxStartUs / lastSlaveRxUs / lastRttUs (µs) on each
- *       successfully parsed response | 每次成功解析应答时记录主机发送起始时刻、
- *       收到回复时刻与两者时间差（µs）
+ *       successfully parsed response; onRxComplete fires once as soon as new
+ *       bytes are detected in the UART RX buffer, before any parsing | 每次成功
+ *       解析应答时记录主机发送起始时刻、收到回复时刻与两者时间差（µs）；
+ *       onRxComplete 在检测到 UART RX 缓冲区有新字节时（解析前）触发一次
  */
 static void libOpenIMU_RequestFrame(void)
 {
     uint64_t startUs;
     uint64_t lastRxUs;
     uint64_t txStartUs;
+    bool rxPulsed = false;
 
     /* 记录最近一次主机发送数据包的起始时间（µs） */
     txStartUs = sLibOpenIMU_IO->getUs();
@@ -1400,16 +1403,23 @@ static void libOpenIMU_RequestFrame(void)
     lastRxUs = startUs;
     do
     {
+        /* 不搬运、不解析：仅检测 UART 接收缓冲区已有新消息，
+         * 在 TryParseFrame / TryParseHexFrame 之前先输出一次 onRxComplete 脉冲；
+         * 每次请求只触发一次，避免同一突发重复打脉冲。 */
+        if (!rxPulsed && (sLibOpenIMU_IO->rxAvailable() > 0U))
+        {
+            rxPulsed = true;
+            if (sLibOpenIMU_IO->onRxComplete != NULL)
+            {
+                sLibOpenIMU_IO->onRxComplete();
+            }
+        }
         if (sLibOpenIMU->uploadFormat == LIBOPENIMU_UPLOAD_FORMAT_STRING)
         {
             if (libOpenIMU_TryParseFrame())
             {
                 sLibOpenIMU->lastSlaveRxUs = sLibOpenIMU_IO->getUs();
                 sLibOpenIMU->lastRttUs = sLibOpenIMU->lastSlaveRxUs - txStartUs;
-                if (sLibOpenIMU_IO->onRxComplete != NULL)
-                {
-                    sLibOpenIMU_IO->onRxComplete();
-                }
                 return;
             }
         }
@@ -1421,10 +1431,6 @@ static void libOpenIMU_RequestFrame(void)
             {
                 sLibOpenIMU->lastSlaveRxUs = sLibOpenIMU_IO->getUs();
                 sLibOpenIMU->lastRttUs = sLibOpenIMU->lastSlaveRxUs - txStartUs;
-                if (sLibOpenIMU_IO->onRxComplete != NULL)
-                {
-                    sLibOpenIMU_IO->onRxComplete();
-                }
                 return;
             }
             if (sLibOpenIMU->rxLen != rxLenBefore)
