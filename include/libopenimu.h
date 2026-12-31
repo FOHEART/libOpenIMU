@@ -165,7 +165,6 @@ typedef struct
 	uint32_t bootInitDelayMs;                            /*!< 上电后等待模组初始化完成延时（ms），默认 LIBOPENIMU_BOOT_INIT_DELAY_MS */
 	XFPK_Type ( *getXfpkType )( void );                  /*!< 读取节点配置的算法滤波类型 */
 	void ( *onTxStart )( void );                         /*!< 可选：主机发送数据包前回调（调试脉冲），为 NULL 时不调用 */
-	void ( *onRxComplete )( void );                      /*!< 可选：收到完整回复数据包后回调（调试脉冲），为 NULL 时不调用 */
 }libOpenIMU_IO;
 #pragma pack()
 
