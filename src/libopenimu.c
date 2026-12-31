@@ -1377,15 +1377,22 @@ static bool libOpenIMU_TryParseHexFrame(void)
  *          残留/丢失字节不会污染下一次应答
  * @return void
  * @note Wait window is LIBOPENIMU_FRAME_TIMEOUT_MS | 等待窗口为LIBOPENIMU_FRAME_TIMEOUT_MS
+ * @note Records lastHostTxStartUs / lastSlaveRxUs / lastRttUs (µs) on each
+ *       successfully parsed response | 每次成功解析应答时记录主机发送起始时刻、
+ *       收到回复时刻与两者时间差（µs）
  */
 static void libOpenIMU_RequestFrame(void)
 {
     uint64_t startUs;
     uint64_t lastRxUs;
+    uint64_t txStartUs;
 
+    /* 记录最近一次主机发送数据包的起始时间（µs） */
+    txStartUs = sLibOpenIMU_IO->getUs();
+    sLibOpenIMU->lastHostTxStartUs = txStartUs;
     libOpenIMU_SendCmd(LIBOPENIMU_CMD_REQUEST_FRAME);
 
-    startUs = sLibOpenIMU_IO->getUs();
+    startUs = txStartUs;
     lastRxUs = startUs;
     do
     {
@@ -1393,6 +1400,8 @@ static void libOpenIMU_RequestFrame(void)
         {
             if (libOpenIMU_TryParseFrame())
             {
+                sLibOpenIMU->lastSlaveRxUs = sLibOpenIMU_IO->getUs();
+                sLibOpenIMU->lastRttUs = sLibOpenIMU->lastSlaveRxUs - txStartUs;
                 return;
             }
         }
@@ -1402,6 +1411,8 @@ static void libOpenIMU_RequestFrame(void)
 
             if (libOpenIMU_TryParseHexFrame())
             {
+                sLibOpenIMU->lastSlaveRxUs = sLibOpenIMU_IO->getUs();
+                sLibOpenIMU->lastRttUs = sLibOpenIMU->lastSlaveRxUs - txStartUs;
                 return;
             }
             if (sLibOpenIMU->rxLen != rxLenBefore)

@@ -255,6 +255,9 @@ typedef struct
 	uint8_t lastError;                     /*!< 最近一次执行错误码（libOpenIMU_Error；经 GetLastError 查询） */
 	uint8_t pollErrActive;                 /*!< 上一次 Poll 是否处于错误状态（边沿标记，日志限频用） */
 	uint32_t pollErrCount;                 /*!< Poll 返回非 OK 错误码的累计次数（不回绕取上限） */
+	uint64_t lastHostTxStartUs;            /*!< 最近一次主机发送数据包的起始时间（µs，getUs 基准） */
+	uint64_t lastSlaveRxUs;                /*!< 最近一次收到从机回复数据包的时刻（µs，getUs 基准） */
+	uint64_t lastRttUs;                    /*!< 上述两个时间之差（µs，lastSlaveRxUs - lastHostTxStartUs） */
 }libOpenIMU_TypeDef;
 
 /** @} */
